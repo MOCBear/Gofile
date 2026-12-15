@@ -466,6 +466,8 @@ body[data-reduce-motion="true"] *, body[data-reduce-motion="true"] *::before, bo
 .about-meta div { padding: 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface-soft); }
 .about-meta dt { color: var(--text-faint); font-size: 10px; }
 .about-meta dd { margin: 6px 0 0; color: var(--text); font-size: 14px; font-weight: 650; }
+.license-link { color: var(--accent); cursor: pointer; }
+.license-link:hover { text-decoration: underline; }
 .about-subtitle { margin: 0 0 12px; font-size: 12px; }
 .about-projects { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
 .about-projects li { display: grid; grid-template-columns: minmax(130px, .7fr) 1.3fr; gap: 12px; padding: 10px 11px; border: 1px solid var(--line); border-radius: 8px; }
@@ -537,4 +539,55 @@ body[data-reduce-motion="true"] *, body[data-reduce-motion="true"] *::before, bo
   .database-tree { max-height: 180px; border-right: 0; border-bottom: 1px solid var(--line); }
   .database-content { padding: 12px; }
   .database-security { display: none; }
+}
+
+/* Appearance: managed backgrounds, API photos and brand images. */
+.brand-mark.has-custom { background: none; box-shadow: none; overflow: hidden; }
+.brand-mark.has-custom img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.appearance-heading { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 26px 0 12px; padding-top: 20px; border-top: 1px solid var(--line); }
+.settings-detail-note + .appearance-heading { margin-top: 16px; padding-top: 0; border-top: 0; }
+.appearance-heading h4 { margin: 0; font-size: 12px; }
+.appearance-section-note { margin-bottom: 12px; }
+.appearance-field { display: flex; flex-direction: column; gap: 7px; }
+.appearance-label { color: var(--text-soft); font-size: 11px; font-weight: 550; }
+.appearance-field .form-note { margin-top: 0; }
+.appearance-hint { color: var(--text-faint); font-size: 10px; line-height: 1.5; }
+.appearance-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.appearance-choice { display: flex; gap: 10px; margin-top: 12px; }
+.inline-row { display: flex; align-items: stretch; gap: 8px; }
+.inline-row input { flex: 1 1 auto; min-width: 0; }
+.inline-row .button { flex: 0 0 auto; }
+.appearance-counter { color: var(--text-faint); font-size: 10px; font-variant-numeric: tabular-nums; }
+.appearance-subsection { margin-top: 16px; padding-top: 14px; border-top: 1px dashed var(--line); }
+.appearance-subheader { display: flex; align-items: baseline; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
+.appearance-subheader strong { font-size: 12px; }
+.appearance-subheader span { color: var(--text-faint); font-size: 10px; }
+.appearance-candidate-strip { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.appearance-candidate-thumb { flex: 0 0 auto; width: 78px; height: 52px; padding: 0; overflow: hidden; border: 2px solid transparent; border-radius: 8px; background: var(--surface-soft); cursor: pointer; }
+.appearance-candidate-thumb.active { border-color: var(--accent); }
+.appearance-candidate-thumb img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.appearance-candidate-preview { margin-top: 12px; padding: 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface-soft); }
+.appearance-candidate-preview img { display: block; width: 100%; height: clamp(130px, 28vw, 190px); object-fit: cover; border-radius: 9px; background: var(--surface); }
+.appearance-preview-actions { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.appearance-preview-meta { margin-right: auto; color: var(--text-faint); font-size: 10px; }
+.appearance-history-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(118px, 1fr)); gap: 10px; margin-top: 12px; }
+.appearance-history-item { position: relative; overflow: hidden; aspect-ratio: 16 / 10; border: 1px solid var(--line); border-radius: 10px; background: var(--surface-soft); }
+.appearance-history-image { display: block; width: 100%; height: 100%; padding: 0; border: 0; background: var(--surface-soft); cursor: pointer; }
+.appearance-history-image img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.appearance-thumb-placeholder { display: grid; width: 100%; height: 100%; place-items: center; color: var(--text-faint); font-size: 12px; }
+.appearance-thumb-remove { position: absolute; top: 5px; right: 5px; z-index: 1; width: 25px; height: 25px; border-radius: 7px; background: color-mix(in srgb, var(--surface-raised) 90%, transparent); box-shadow: 0 2px 8px rgba(20, 25, 40, .18); }
+.appearance-current-badge { position: absolute; bottom: 5px; left: 5px; padding: 2px 6px; border-radius: 999px; background: color-mix(in srgb, var(--accent) 90%, transparent); color: #fff; font-size: 9px; font-weight: 650; pointer-events: none; }
+.appearance-empty { margin: 12px 0 0; padding: 15px; border: 1px dashed var(--line-strong); border-radius: 10px; color: var(--text-faint); font-size: 10px; text-align: center; }
+.brand-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.brand-card { display: flex; align-items: center; gap: 12px; padding: 13px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface-soft); }
+.brand-preview { flex: 0 0 auto; display: grid; width: 56px; height: 56px; place-items: center; overflow: hidden; border: 1px solid var(--line); border-radius: 14px; background: var(--surface); }
+.brand-preview.site img { display: block; width: 100%; height: 100%; padding: 10px; object-fit: contain; }
+.brand-preview .brand-mark { width: 100%; height: 100%; border-radius: 13px; font-size: 26px; box-shadow: none; }
+.brand-copy { display: grid; flex: 1 1 auto; gap: 7px; min-width: 0; }
+.brand-copy strong { font-size: 12px; }
+.brand-copy .appearance-actions { gap: 6px; }
+.brand-copy .button.compact { min-height: 30px; padding: 0 8px; font-size: 11px; }
+@media (max-width: 520px) {
+  .brand-grid { grid-template-columns: 1fr; }
+  .inline-row { flex-direction: column; }
 }

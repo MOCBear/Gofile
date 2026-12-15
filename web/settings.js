@@ -1,44 +1,23 @@
 const SERVER_DEFAULTS = { mysqlEnabled: true, mysqlWrites: true, analysisEnabled: true, queryHistory: false, pageSize: 100, queryTimeoutSeconds: 30, maxConnections: 4, analysisSampleSize: 5000, fullSubscriptionCore: false, keyringEnabled: true };
-const LOCAL_DEFAULTS = { theme: 'system', background: 'default', opacity: .75, blur: 0, reduceMotion: false };
 const CATEGORY_TITLES = { appearance: '外观', network: '网络功能', enhanced: '增强功能', security: '凭据与安全', about: '关于' };
+const LICENSE_CHANGE_TIME = Date.parse('2030-12-15T00:00:00+08:00');
 
-function database() {
-  return new Promise((resolve, reject) => {
-    const request = indexedDB.open('gofile-preferences', 1);
-    request.onupgradeneeded = () => request.result.createObjectStore('background');
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
-  });
-}
-
-async function readBackground() {
-  const db = await database();
-  return new Promise((resolve, reject) => {
-    const request = db.transaction('background').objectStore('background').get('image');
-    request.onsuccess = () => resolve(request.result || '');
-    request.onerror = () => reject(request.error);
-  });
-}
-
-async function writeBackground(value) {
-  const db = await database();
-  return new Promise((resolve, reject) => {
-    const request = db.transaction('background', 'readwrite').objectStore('background').put(value, 'image');
-    request.onsuccess = () => resolve();
-    request.onerror = () => reject(request.error);
-  });
+export function licenseInfo(now = new Date()) {
+  if (now.getTime() >= LICENSE_CHANGE_TIME) {
+    return { text: 'Apache-2.0', title: 'Apache License 2.0 开源许可', href: 'https://www.apache.org/licenses/LICENSE-2.0' };
+  }
+  return { text: 'BSL-1.1', title: '非商业免费，商业授权付费；2030-12-15 转 Apache-2.0', href: 'https://github.com/MOCBear/Gofile/blob/main/LICENSE' };
 }
 
 export class SettingsManager {
-  constructor({ api, toast, confirmAction, onMySQLChange, onOpenOnboarding }) {
+  constructor({ api, toast, confirmAction, onMySQLChange, onOpenOnboarding, appearance }) {
     this.api = api;
     this.toast = toast;
     this.confirmAction = confirmAction;
     this.onMySQLChange = onMySQLChange;
     this.onOpenOnboarding = onOpenOnboarding;
+    this.appearance = appearance;
     this.values = { ...SERVER_DEFAULTS };
-    this.local = { ...LOCAL_DEFAULTS };
-    this.customImage = '';
     this.coreInstalled = false;
     this.saveTimer = null;
     this.saveRunning = false;
@@ -46,14 +25,12 @@ export class SettingsManager {
     this.changeSequence = 0;
     this.resetting = false;
     this.currentCategory = '';
+    this.licenseTimer = setInterval(() => this.updateLicenseInfo(), 60000);
   }
 
   async init() {
-    try { this.local = { ...this.local, ...JSON.parse(localStorage.getItem('gofile-preferences') || '{}') }; } catch {}
-    try { this.customImage = await readBackground(); } catch {}
     this.bind();
     await this.load();
-    await this.applyLocal();
   }
 
   async load() {
@@ -84,10 +61,6 @@ export class SettingsManager {
     document.querySelector('#settingsBack').addEventListener('click', () => this.showCategories());
     document.querySelector('#openOnboarding').addEventListener('click', () => this.onOpenOnboarding?.());
     document.querySelectorAll('.settings-category').forEach(button => button.addEventListener('click', () => this.showCategory(button.dataset.category)));
-    document.querySelector('#settingBackgroundFile').addEventListener('change', event => this.selectImage(event.target.files[0]));
-    for (const id of ['settingTheme', 'settingBackground', 'settingBackgroundOpacity', 'settingBackgroundBlur', 'settingReduceMotion']) {
-      for (const eventName of ['input', 'change']) document.querySelector(`#${id}`).addEventListener(eventName, () => this.preview());
-    }
     for (const id of ['settingMySQLEnabled', 'settingMySQLWrites', 'settingAnalysis', 'settingQueryHistory', 'settingPageSize', 'settingQueryTimeout', 'settingMaxConnections', 'settingAnalysisSample', 'settingFullSubscriptionCore', 'settingKeyringEnabled']) {
       for (const eventName of ['input', 'change']) document.querySelector(`#${id}`).addEventListener(eventName, () => this.queueSave());
     }
@@ -97,6 +70,7 @@ export class SettingsManager {
     if (!this.saveRunning && !this.saveTimer && !this.saveQueued) this.populate();
     this.showCategories();
     this.loadCoreStatus();
+    this.appearance?.refresh();
     document.querySelector('#settingsDialog').showModal();
   }
 
@@ -117,6 +91,16 @@ export class SettingsManager {
     document.querySelectorAll('#settingsDetail section').forEach(section => section.classList.toggle('hidden', section.dataset.category !== category));
     document.querySelector('#settingsDialog .modal-header h2').textContent = `设置 / ${CATEGORY_TITLES[category]}`;
     document.querySelector('#settingsDialog .modal-body').scrollTop = 0;
+    this.updateLicenseInfo();
+  }
+
+  updateLicenseInfo() {
+    const link = document.querySelector('#licenseLink');
+    if (!link) return;
+    const info = licenseInfo();
+    link.textContent = info.text;
+    link.title = info.title;
+    link.href = info.href;
   }
 
   populate() {
@@ -131,11 +115,6 @@ export class SettingsManager {
     document.querySelector('#settingAnalysisSample').value = value.analysisSampleSize;
     document.querySelector('#settingFullSubscriptionCore').checked = value.fullSubscriptionCore;
     document.querySelector('#settingKeyringEnabled').checked = value.keyringEnabled;
-    document.querySelector('#settingTheme').value = this.local.theme;
-    document.querySelector('#settingBackground').value = this.local.background;
-    document.querySelector('#settingBackgroundOpacity').value = this.local.opacity;
-    document.querySelector('#settingBackgroundBlur').value = this.local.blur;
-    document.querySelector('#settingReduceMotion').checked = this.local.reduceMotion;
   }
 
   readMySQLForm() {
@@ -150,16 +129,6 @@ export class SettingsManager {
       analysisSampleSize: Number(document.querySelector('#settingAnalysisSample').value),
       fullSubscriptionCore: document.querySelector('#settingFullSubscriptionCore').checked,
       keyringEnabled: document.querySelector('#settingKeyringEnabled').checked,
-    };
-  }
-
-  readLocalForm() {
-    return {
-      theme: document.querySelector('#settingTheme').value,
-      background: document.querySelector('#settingBackground').value,
-      opacity: Number(document.querySelector('#settingBackgroundOpacity').value),
-      blur: Number(document.querySelector('#settingBackgroundBlur').value),
-      reduceMotion: document.querySelector('#settingReduceMotion').checked,
     };
   }
 
@@ -216,7 +185,7 @@ export class SettingsManager {
 
   async reset() {
     if (this.resetting) return;
-    const confirmed = await this.confirmAction('恢复默认设置', '将恢复所有服务端和外观设置。保存的远程位置与钥匙串凭据不会删除，此操作会立即生效。', '恢复默认', true);
+    const confirmed = await this.confirmAction('恢复默认设置', '将恢复服务端设置和界面默认值，并移除当前背景、自定义网站图标与应用内 G 图标。历史背景图片及其开关会保留；保存的远程位置与钥匙串凭据不会删除。此操作会立即生效。', '恢复默认', true);
     if (!confirmed) return;
     this.resetting = true;
     this.changeSequence++;
@@ -229,13 +198,9 @@ export class SettingsManager {
       while (this.saveRunning) await new Promise(resolve => setTimeout(resolve, 50));
       button.textContent = '正在恢复…';
       this.values = await this.api('/api/settings', { method: 'PUT', json: SERVER_DEFAULTS });
-      this.local = { ...LOCAL_DEFAULTS };
-      this.customImage = '';
-      try { await writeBackground(''); } catch {}
-      this.saveLocal();
+      await this.appearance?.reset();
       this.populate();
       this.showCategories();
-      await this.applyLocal();
       this.onMySQLChange?.(this.values);
       this.saveStatus('已恢复默认设置');
       this.toast('已恢复默认设置', 'success');
@@ -247,55 +212,5 @@ export class SettingsManager {
       button.disabled = false;
       button.textContent = '恢复默认';
     }
-  }
-
-  preview() {
-    this.local = this.readLocalForm();
-    this.saveLocal();
-    this.applyLocal();
-  }
-
-  saveLocal() { localStorage.setItem('gofile-preferences', JSON.stringify(this.local)); }
-
-  async applyLocal() {
-    const dark = this.local.theme === 'dark' || (this.local.theme === 'system' && matchMedia('(prefers-color-scheme: dark)').matches);
-    document.documentElement.dataset.theme = dark ? 'dark' : 'light';
-    document.querySelector('#themeToggle use')?.setAttribute('href', dark ? '#i-sun' : '#i-moon');
-    document.body.dataset.reduceMotion = String(this.local.reduceMotion);
-    document.body.style.setProperty('--gofile-bg-opacity', this.local.opacity);
-    document.body.style.setProperty('--gofile-bg-blur', `${this.local.blur}px`);
-    const backgrounds = {
-      default: 'none',
-      aurora: 'radial-gradient(circle at 15% 20%, rgba(91,91,214,.35), transparent 40%), radial-gradient(circle at 85% 75%, rgba(37,166,117,.2), transparent 42%)',
-      grid: 'linear-gradient(rgba(91,91,214,.06) 1px, transparent 1px), linear-gradient(90deg, rgba(91,91,214,.06) 1px, transparent 1px)',
-      custom: this.customImage ? `url("${this.customImage}")` : 'none',
-    };
-    document.body.style.setProperty('--gofile-bg-image', backgrounds[this.local.background] || 'none');
-    document.body.style.backgroundSize = this.local.background === 'grid' ? '32px 32px' : 'cover';
-  }
-
-  cycleTheme() {
-    const current = document.documentElement.dataset.theme;
-    this.local.theme = current === 'dark' ? 'light' : 'dark';
-    this.saveLocal();
-    this.applyLocal();
-  }
-
-  async selectImage(file) {
-    if (!file) return;
-    if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) { this.toast('背景仅支持 PNG、JPEG 或 WebP', 'error'); return; }
-    if (file.size > 5 * 1024 * 1024) { this.toast('背景图片不能超过 5 MiB', 'error'); return; }
-    const data = await new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(reader.result);
-      reader.onerror = () => reject(reader.error);
-      reader.readAsDataURL(file);
-    });
-    this.customImage = data;
-    await writeBackground(data);
-    document.querySelector('#settingBackground').value = 'custom';
-    this.local = this.readLocalForm();
-    this.saveLocal();
-    await this.applyLocal();
   }
 }
