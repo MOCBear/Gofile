@@ -154,7 +154,7 @@ MySQL 密码优先通过 `zalando/go-keyring` 保存到系统钥匙串，CA 只�
 
 ### 设置持久化
 
-顶栏“设置”采用两级递进导航：总览显示外观、网络功能、增强功能、凭据与安全和关于，进入类别后才显示对应设置；所有修改自动保存，不再需要保存按钮。首次使用会显示可跳过的友好引导，之后可从设置总览的“使用引导”重新打开。“关于”页面展示当前版本 `v1.0`、官网状态及主要开源项目主页；当前官网暂未上线。
+顶栏“设置”采用两级递进导航：总览显示外观、网络功能、增强功能、凭据与安全和关于，进入类别后才显示对应设置；所有修改自动保存，不再需要保存按钮。首次使用会显示可跳过的友好引导，之后可从设置总览的“使用引导”重新打开。“关于”页面展示当前版本 `v1.0`、项目官网及主要开源项目主页；项目官网为 https://github.com/MOCBear/Gofile。
 
 - 服务端设置通过串行、去抖请求保存到 `os.UserConfigDir()` 下的 `GoFile/settings.json`，可用 `-settings` 改写路径。文件权限为 `0600`，并通过临时文件替换提交。
 - macOS 通常为 `~/Library/Application Support/GoFile/settings.json`，Linux 通常为 `~/.config/GoFile/settings.json`，Windows 通常为 `%AppData%\GoFile\settings.json`。
