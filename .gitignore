@@ -1,0 +1,12 @@
+.DS_Store
+gofile
+*.log
+.env
+.env.*
+*.pem
+*.key
+settings.json
+profiles.json
+runtime/
+*.test
+*.out
