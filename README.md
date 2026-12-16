@@ -2,6 +2,36 @@
 
 GoFile 是一个基于浏览器的本地文件与 MySQL 管理工作台。后端使用 Go `net/http` 提供 REST 服务，前端使用原生 HTML、CSS 和 JavaScript，静态资源通过 `go:embed` 内嵌到可执行文件中，无需单独部署前端。
 
+## 下载与运行
+
+已构建的程序包见 [GitHub Releases](https://github.com/MOCBear/Gofile/releases/latest)。每个程序包都包含 GoFile 可执行文件、对应平台的官方 7-Zip 26.06 控制台程序、启动脚本和许可证文件；使用预编译包不需要安装 Go，也不需要另外配置 `7zz`。
+
+| 平台 | 架构 | 压缩包 | 启动方式 |
+| --- | --- | --- | --- |
+| Linux | amd64、arm64 | `.tar.gz` | 解压后运行 `./gofile -open` |
+| macOS | amd64、arm64 | `.tar.gz` | 解压后运行 `./gofile -open`，或双击 `GoFile.command` |
+| Windows | amd64、arm64 | `.zip` | 解压后双击 `GoFile.cmd`，或在命令行运行它 |
+
+- Linux 和 macOS 包中的 `gofile` 是启动脚本，会把随包提供的 `7zz` 传给实际可执行文件 `gofile-bin`，并转发额外参数；Windows 包通过 `GoFile.cmd` 使用内置的 `7z.exe` 和 `7z.dll`。不要单独移动脚本和二进制。
+- 默认访问地址为 `http://127.0.0.1:8080`，默认管理根目录为 `/`。建议限定管理范围，例如 `./gofile -root ~/Files -open`；Windows 可运行 `GoFile.cmd -root D:\Files`。
+- 发布包未进行平台代码签名。macOS 可能被 Gatekeeper 阻止，可右键选择“打开”，或对解压目录执行 `xattr -dr com.apple.quarantine <目录>`；Windows 可能显示 SmartScreen 提示，请在核对来源后选择允许运行。
+- 每个发布页附带 `SHA256SUMS`，下载后请先校验文件完整性。Windows 上请通过 `GoFile.cmd` 启动，或自行向 `gofile.exe` 传入 `-sevenzip <7z.exe 路径>`。
+- 从源码构建和运行仍需要本机安装 Go 与 7-Zip 控制台，见下文“环境要求”和“构建与运行”。
+
+### 容器镜像
+
+Linux 容器镜像发布到 GitHub Container Registry：`ghcr.io/mocbear/gofile`（`linux/amd64`、`linux/arm64`）。镜像包含 GoFile 与 7-Zip，`/data` 用于管理文件，`/state` 保存配置、下载缓存和外观数据。容器监听非回环地址，必须提供访问令牌：
+
+```bash
+docker run --rm -p 8080:8080 \
+  -e GOFILE_TOKEN='替换为高强度随机令牌' \
+  -v /path/to/files:/data \
+  -v gofile-state:/state \
+  ghcr.io/mocbear/gofile:latest
+```
+
+启动后访问 `http://127.0.0.1:8080` 并在页面输入同一令牌。`v*` 标签的镜像会发布版本标签和 `latest`；具体可用标签以镜像仓库页面为准。
+
 ## 授权与开源说明
 
 GoFile 自身代码采用 Business Source License 1.1：非商业使用免费，商业使用需另行付费，并约定 2030-12-15 转为 Apache-2.0。BSL 属于源码可用授权，不是 OSI 认可的开源许可证。详见 `LICENSE`。
@@ -58,7 +88,7 @@ GoFile 自身代码采用 Business Source License 1.1：非商业使用免费，
 | 本地文件 | Go `os.Root`、私有归档快照、暂存提交与失败回滚 |
 | 前端 | 原生 HTML/CSS/JavaScript ES Modules，无 Node.js 运行时或前端构建步骤 |
 | 静态资源 | `go:embed`，随 Go 可执行文件分发 |
-| 归档 | 开源 [ip7z/7zip](https://github.com/ip7z/7zip) 的 `7zz` 可执行文件 |
+| 归档 | 开源 [ip7z/7zip](https://github.com/ip7z/7zip) 26.06 控制台程序（Linux/macOS 的 `7zz`/`7zzs` 或 Windows 的 `7z.exe`；发布包已内置） |
 | BT 下载 | `github.com/anacrolix/torrent` |
 | MySQL | `database/sql` 与 `github.com/go-sql-driver/mysql` |
 | 远程协议 | WebDAV、SMB、FTP、SFTP 对应 Go 客户端库 |
@@ -70,7 +100,7 @@ GoFile 自身代码采用 Business Source License 1.1：非商业使用免费，
 - 支持 ES Modules 和 `<dialog>` 的现代浏览器
 - MySQL、WebDAV、SMB、FTP、SFTP 服务均为可选外部服务，GoFile 本身不内置这些服务端
 
-`7zz` 是运行依赖，即使只使用文件管理功能，启动时也必须能够找到它。MySQL 连接由 Go 驱动直接完成，不依赖本机 `mysql` 命令行客户端。轻量下载代理不需要额外组件；完整核心当前内置 macOS ARM64/AMD64 的固定版本与摘要，其他平台会明确提示暂无经过校验的核心。
+`7zz` 是源码运行依赖，即使只使用文件管理功能，启动时也必须能够找到它；Windows 源码运行时可使用 `-sevenzip` 指向带 `7z.dll` 的 `7z.exe`。Releases 中的预编译包已自带 7-Zip 控制台和启动脚本，不需要安装 Go 或单独配置 7-Zip。MySQL 连接由 Go 驱动直接完成，不依赖本机 `mysql` 命令行客户端。轻量下载代理不需要额外组件；完整核心当前内置 macOS ARM64/AMD64 的固定版本与摘要，其他平台会明确提示暂无经过校验的核心。
 
 ## 构建与运行
 
