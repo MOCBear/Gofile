@@ -1,0 +1,248 @@
+name: Verify release packages
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to verify"
+        required: true
+        default: "v1.0"
+        type: string
+  release:
+    types:
+      - published
+
+permissions:
+  contents: read
+
+jobs:
+  unix:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: linux
+          - os: macos-latest
+            platform: macos
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    env:
+      TAG: ${{ github.event.inputs.tag || github.event.release.tag_name }}
+      PLATFORM: ${{ matrix.platform }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Download and smoke-test package
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$RUNNER_ARCH" in
+            X64) arch=amd64 ;;
+            ARM64) arch=arm64 ;;
+            *) echo "unsupported runner architecture: $RUNNER_ARCH" >&2; exit 1 ;;
+          esac
+          asset="gofile-${TAG}-${PLATFORM}-${arch}.tar.gz"
+          work=$(mktemp -d)
+          server_pid=""
+          cleanup() {
+            if [ -n "$server_pid" ]; then
+              kill "$server_pid" 2>/dev/null || true
+              wait "$server_pid" 2>/dev/null || true
+            fi
+            rm -rf "$work"
+          }
+          trap cleanup EXIT
+          mkdir -p "$work/download" "$work/unpack" "$work/files" "$work/state"
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "$asset" --dir "$work/download" --clobber
+          tar -xzf "$work/download/$asset" -C "$work/unpack"
+          pkg="$work/unpack/gofile-${TAG}-${PLATFORM}-${arch}"
+          if [ "$PLATFORM" = "macos" ]; then
+            launcher="$pkg/GoFile.command"
+          else
+            launcher="$pkg/gofile"
+          fi
+          test -x "$launcher"
+          python3 - "$work/files" <<'PY'
+          import pathlib
+          import sys
+
+          name = "\u4e2d\u6587 \u6587\u4ef6.txt"
+          (pathlib.Path(sys.argv[1]) / name).write_text(
+              "GoFile release smoke test\n", encoding="utf-8"
+          )
+          PY
+          "$launcher" -open=false -addr 127.0.0.1:18080 -root "$work/files" \
+            -settings "$work/state/settings.json" -download-cache "$work/state/cache" \
+            >"$work/server.log" 2>&1 &
+          server_pid=$!
+          base=http://127.0.0.1:18080
+          healthy=0
+          for attempt in $(seq 1 60); do
+            if curl -fsS --max-time 2 "$base/api/health" >/dev/null 2>&1; then
+              healthy=1
+              break
+            fi
+            if ! kill -0 "$server_pid" 2>/dev/null; then
+              break
+            fi
+            sleep 0.5
+          done
+          if [ "$healthy" -ne 1 ]; then
+            echo "GoFile did not become healthy" >&2
+            cat "$work/server.log" >&2 || true
+            exit 1
+          fi
+          curl -fsS "$base/api/health"
+          echo
+          python3 - "$work" <<'PY'
+          import json
+          import pathlib
+          import sys
+          import time
+          import urllib.parse
+          import urllib.request
+
+          work = pathlib.Path(sys.argv[1])
+          base = "http://127.0.0.1:18080"
+          name = "\u4e2d\u6587 \u6587\u4ef6.txt"
+
+          def request(path, payload=None):
+              data = None if payload is None else json.dumps(payload).encode("utf-8")
+              request = urllib.request.Request(
+                  base + path, data=data, method="GET" if payload is None else "POST"
+              )
+              if payload is not None:
+                  request.add_header("Content-Type", "application/json")
+                  request.add_header("X-GoFile-Request", "1")
+              with urllib.request.urlopen(request, timeout=10) as response:
+                  return json.load(response)
+
+          def wait_task(task_id):
+              for _ in range(150):
+                  task = request("/api/tasks/" + task_id)
+                  if task["status"] == "succeeded":
+                      return
+                  if task["status"] == "failed":
+                      raise SystemExit("task failed: " + str(task))
+                  time.sleep(0.2)
+              raise SystemExit("task timed out: " + task_id)
+
+          created = request(
+              "/api/archive/compress",
+              {"paths": [name], "destination": "archive.zip", "format": "zip"},
+          )
+          wait_task(created["taskID"])
+          listing = request("/api/iso/list?path=" + urllib.parse.quote("archive.zip"))
+          if not any(entry["path"] == name for entry in listing["entries"]):
+              raise SystemExit("archive listing lost the UTF-8 filename: " + str(listing))
+          extracted = request(
+              "/api/archive/extract",
+              {"path": "archive.zip", "destination": "extracted"},
+          )
+          wait_task(extracted["taskID"])
+          result = work / "files" / "extracted" / name
+          if not result.is_file():
+              raise SystemExit("extracted file is missing: " + str(result))
+          print(result.read_text(encoding="utf-8").strip())
+          PY
+          echo "smoke test passed: $asset"
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    env:
+      TAG: ${{ github.event.inputs.tag || github.event.release.tag_name }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Download and smoke-test package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $arch = switch ($env:RUNNER_ARCH) {
+            'X64' { 'amd64' }
+            'ARM64' { 'arm64' }
+            default { throw "unsupported runner architecture: $env:RUNNER_ARCH" }
+          }
+          $tag = $env:TAG
+          $asset = "gofile-$tag-windows-$arch.zip"
+          $work = Join-Path $env:RUNNER_TEMP ("gofile-verify-" + [guid]::NewGuid().ToString('N'))
+          $download = Join-Path $work 'download'
+          $unpack = Join-Path $work 'unpack'
+          $files = Join-Path $work 'files'
+          $state = Join-Path $work 'state'
+          $log = Join-Path $work 'server.log'
+          $err = Join-Path $work 'server.err'
+          $proc = $null
+          try {
+            New-Item -ItemType Directory -Path $download, $unpack, $files, $state -Force | Out-Null
+            gh release download $tag --repo $env:GITHUB_REPOSITORY --pattern $asset --dir $download --clobber
+            Expand-Archive -LiteralPath (Join-Path $download $asset) -DestinationPath $unpack -Force
+            $pkg = Join-Path $unpack "gofile-$tag-windows-$arch"
+            $launcher = Join-Path $pkg 'GoFile.cmd'
+            if (-not (Test-Path -LiteralPath $launcher)) { throw "launcher not found: $launcher" }
+            $name = "$([char]0x4e2d)$([char]0x6587) $([char]0x6587)$([char]0x4ef6).txt"
+            [IO.File]::WriteAllText(
+              (Join-Path $files $name),
+              "GoFile release smoke test`n",
+              (New-Object System.Text.UTF8Encoding($false))
+            )
+            $inner = "`"$launcher`" -open=false -addr 127.0.0.1:18080 -root `"$files`" -settings `"$state\settings.json`" -download-cache `"$state\cache`""
+            $arguments = "/d /s /c `"$inner`""
+            $proc = Start-Process -FilePath $env:ComSpec -ArgumentList $arguments -PassThru -WindowStyle Hidden `
+              -RedirectStandardOutput $log -RedirectStandardError $err
+            $base = 'http://127.0.0.1:18080'
+            $healthy = $false
+            for ($i = 0; $i -lt 60; $i++) {
+              try {
+                Invoke-RestMethod -Uri "$base/api/health" -TimeoutSec 2 | Out-Null
+                $healthy = $true
+                break
+              } catch {
+                if ($proc.HasExited) { break }
+                Start-Sleep -Milliseconds 500
+              }
+            }
+            if (-not $healthy) { throw 'GoFile did not become healthy' }
+            $headers = @{ 'X-GoFile-Request' = '1' }
+            function Wait-Task([string]$id) {
+              for ($i = 0; $i -lt 150; $i++) {
+                $task = Invoke-RestMethod -Uri "$base/api/tasks/$id"
+                if ($task.status -eq 'succeeded') { return }
+                if ($task.status -eq 'failed') { throw "task failed: $($task | ConvertTo-Json -Compress)" }
+                Start-Sleep -Milliseconds 200
+              }
+              throw "task timed out: $id"
+            }
+            $compress = @{ paths = @($name); destination = 'archive.zip'; format = 'zip' } | ConvertTo-Json -Compress
+            $created = Invoke-RestMethod -Method Post -Uri "$base/api/archive/compress" -Headers $headers `
+              -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($compress))
+            Wait-Task $created.taskID
+            $listing = Invoke-RestMethod -Uri "$base/api/iso/list?path=archive.zip"
+            if (-not ($listing.entries.path -contains $name)) {
+              throw "archive listing lost the UTF-8 filename: $($listing | ConvertTo-Json -Compress -Depth 5)"
+            }
+            $extract = @{ path = 'archive.zip'; destination = 'extracted' } | ConvertTo-Json -Compress
+            $started = Invoke-RestMethod -Method Post -Uri "$base/api/archive/extract" -Headers $headers `
+              -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($extract))
+            Wait-Task $started.taskID
+            $result = Join-Path $files "extracted\$name"
+            if (-not (Test-Path -LiteralPath $result)) { throw "extracted file is missing: $result" }
+            Write-Host ([IO.File]::ReadAllText($result, [Text.Encoding]::UTF8).Trim())
+            Write-Host "smoke test passed: $asset"
+          } catch {
+            if (Test-Path -LiteralPath $log) {
+              Write-Host '--- server stdout ---'
+              Get-Content -LiteralPath $log
+            }
+            if (Test-Path -LiteralPath $err) {
+              Write-Host '--- server stderr ---'
+              Get-Content -LiteralPath $err
+            }
+            throw
+          } finally {
+            if ($null -ne $proc -and -not $proc.HasExited) {
+              & taskkill.exe /PID $proc.Id /T /F | Out-Null
+            }
+            Get-Process -Name gofile -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+          }
