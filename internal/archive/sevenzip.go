@@ -86,7 +86,9 @@ func NewWithLimits(binary string, limits Limits) (*SevenZip, error) {
 func (z *SevenZip) List(ctx context.Context, archive string) ([]Entry, error) {
 	listCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	cmd := exec.CommandContext(listCtx, z.Binary, "l", "-slt", "-ba", "--", archive)
+	// Windows 版 7z.exe 的控制台输出默认使用系统 OEM 代码页，而下面的解析器按
+	// UTF-8 读取。显式指定 UTF-8 也保证 7zz 与 7zzs 在不同平台上输出一致。
+	cmd := exec.CommandContext(listCtx, z.Binary, "l", "-slt", "-ba", "-sccUTF-8", "--", archive)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, err
@@ -230,7 +232,7 @@ func (z *SevenZip) Create(ctx context.Context, workDir, output string, inputs []
 			return errors.New("文件名无效")
 		}
 	}
-	args := []string{"a", "-t" + format, "-mmt=1"}
+	args := []string{"a", "-t" + format, "-mmt=1", "-sccUTF-8"}
 	if format == "7z" {
 		args = append(args, "-md=64k", "-mfb=32")
 	}
@@ -295,7 +297,7 @@ func (z *SevenZip) ExtractEntries(ctx context.Context, archive, destination stri
 			}
 		}
 	}()
-	args := []string{"x", archive, "-o" + temp, "-bsp1", "-bso1", "-y", "--"}
+	args := []string{"x", archive, "-o" + temp, "-bsp1", "-bso1", "-y", "-sccUTF-8", "--"}
 	args = append(args, entries...)
 	runErr := z.run(extractCtx, parent, progress, args...)
 	cancel()
