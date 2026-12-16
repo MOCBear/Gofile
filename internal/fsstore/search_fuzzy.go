@@ -24,6 +24,10 @@ type scoredEntry struct {
 	score int
 }
 
+// FuzzyScore 对“名称”和“相对路径”分别计算子序列模糊匹配得分：
+//   - 名称命中权重更高（×3 + 100），并且前缀/子串命中额外加分；
+//   - 仅路径命中时使用路径得分；
+//   - 查询为空或超过 256 个 rune 时直接不匹配。
 func FuzzyScore(query, name, relativePath string) (int, bool) {
 	queryRunes := []rune(strings.ToLower(strings.TrimSpace(query)))
 	if len(queryRunes) == 0 || len(queryRunes) > 256 {
@@ -50,6 +54,9 @@ func FuzzyScore(query, name, relativePath string) (int, bool) {
 	return score, true
 }
 
+// subsequenceScore 计算 query 作为 candidate 子序列的得分。
+// 连续匹配、词首/分隔符后匹配会加分，长候选串略微减分；
+// 全部 query 字符匹配完成即返回成功，否则返回 false。
 func subsequenceScore(query, candidate []rune) (int, bool) {
 	if len(query) == 0 || len(candidate) == 0 {
 		return 0, false
@@ -77,6 +84,9 @@ func subsequenceScore(query, candidate []rune) (int, bool) {
 	return 0, false
 }
 
+// GlobalSearch 从管理根目录开始递归做全局模糊搜索，通过 emit 分批次流式返回结果。
+// limit 默认与上限均为 100；查询超过 256 个 rune 时返回错误。
+// 调用方可通过 ctx 取消搜索，并被外层 HTTP 处理器限制为 15 秒超时。
 func (s *Store) GlobalSearch(ctx context.Context, query string, limit int, emit func(FuzzyBatch) error) error {
 	if limit <= 0 || limit > 100 {
 		limit = 100
@@ -87,6 +97,10 @@ func (s *Store) GlobalSearch(ctx context.Context, query string, limit int, emit 
 	return s.fuzzySearch(ctx, ".", query, limit, emit)
 }
 
+// fuzzySearch 在 base 目录内递归遍历，维护按得分排序、长度为 limit 的候选集，
+// 并周期性通过 emit 推送当前批次；遍历结束推送 Complete=true 的最终批次。
+// 遍历中拒绝符号链接、限制深度 256，并在每批读取与每个条目处检查 ctx，
+// 防止目录树异常或请求取消后继续占用资源。
 func (s *Store) fuzzySearch(ctx context.Context, base, query string, limit int, emit func(FuzzyBatch) error) error {
 	query = strings.TrimSpace(query)
 	if query == "" {

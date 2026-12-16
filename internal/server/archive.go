@@ -23,6 +23,8 @@ type archiveRequest struct {
 	Entries     []string `json:"entries"`
 }
 
+// handleCompress 校验格式与输入后创建压缩任务。目标已存在时直接返回 409，
+// 任务成功后通过 store.Write 以非覆盖方式提交，避免并发创建同名归档。
 func (s *Server) handleCompress(w http.ResponseWriter, r *http.Request) {
 	var req archiveRequest
 	if !decodeJSON(w, r, &req) {
@@ -61,6 +63,8 @@ func (s *Server) handleCompress(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusAccepted, map[string]any{"taskID": task.ID})
 }
 
+// compressTask 把输入复制到快照，调用 7zz 写入临时归档，再导入目标位置。
+// 快照和临时归档都在 defer 中清理。
 func (s *Server) compressTask(ctx context.Context, req archiveRequest, progress func(float64)) error {
 	snapshot, inputs, cleanup, err := s.store.Snapshot(ctx, req.Paths)
 	if err != nil {
@@ -91,6 +95,7 @@ func (s *Server) compressTask(ctx context.Context, req archiveRequest, progress 
 	return s.store.Write(req.Destination, file, false)
 }
 
+// handleExtract 校验归档文件（非目录）与目标不存在后创建解压任务。
 func (s *Server) handleExtract(w http.ResponseWriter, r *http.Request) {
 	var req archiveRequest
 	if !decodeJSON(w, r, &req) {
@@ -130,6 +135,8 @@ func (s *Server) handleExtract(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusAccepted, map[string]any{"taskID": task.ID})
 }
 
+// extractTask 对归档做快照，解压到临时目录，再把结果作为新目录导入目标。
+// 目标在任务开始前由 handleExtract 检查不存在，导入阶段会再次检查。
 func (s *Server) extractTask(ctx context.Context, req archiveRequest, progress func(float64)) error {
 	snapshot, inputs, cleanup, err := s.store.Snapshot(ctx, []string{req.Path})
 	if err != nil {
@@ -148,8 +155,21 @@ func (s *Server) extractTask(ctx context.Context, req archiveRequest, progress f
 	return s.store.ImportDirectory(ctx, output, req.Destination)
 }
 
+// handleISOList 只读列出 ISO/归档内容。先校验路径是普通文件再创建快照，
+// 避免对目录（尤其是根目录）递归快照造成磁盘与 CPU 滥用。
 func (s *Server) handleISOList(w http.ResponseWriter, r *http.Request) {
-	snapshot, inputs, cleanup, err := s.store.Snapshot(r.Context(), []string{r.URL.Query().Get("path")})
+	rel := r.URL.Query().Get("path")
+	info, err := s.store.Stat(rel)
+	if err != nil {
+		writeError(w, err, errorStatus(err))
+		return
+	}
+	// 快照会递归复制目标路径；提前拒绝目录，避免请求根目录时复制整个管理目录。
+	if info.Directory {
+		writeError(w, fmt.Errorf("归档路径不能是目录"), http.StatusBadRequest)
+		return
+	}
+	snapshot, inputs, cleanup, err := s.store.Snapshot(r.Context(), []string{rel})
 	if err != nil {
 		writeError(w, err, errorStatus(err))
 		return
@@ -163,8 +183,20 @@ func (s *Server) handleISOList(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"entries": entries})
 }
 
+// handleISOFile 预览归档内单个条目：限制 32 MiB，使用受限 CSP 与 sandbox，
+// 仅对白名单媒体类型内联显示，其他类型强制作为附件下载。
 func (s *Server) handleISOFile(w http.ResponseWriter, r *http.Request) {
-	snapshot, inputs, cleanup, err := s.store.Snapshot(r.Context(), []string{r.URL.Query().Get("path")})
+	rel := r.URL.Query().Get("path")
+	info, err := s.store.Stat(rel)
+	if err != nil {
+		writeError(w, err, errorStatus(err))
+		return
+	}
+	if info.Directory {
+		writeError(w, fmt.Errorf("归档路径不能是目录"), http.StatusBadRequest)
+		return
+	}
+	snapshot, inputs, cleanup, err := s.store.Snapshot(r.Context(), []string{rel})
 	if err != nil {
 		writeError(w, err, errorStatus(err))
 		return
@@ -198,6 +230,8 @@ func archiveContentType(name string) (string, string) {
 	return "application/octet-stream", "attachment"
 }
 
+// handleDownload 把选中的本地文件/目录先快照，再用 7zz 打包成 zip，
+// 最后以附件形式返回“GoFile-下载.zip”。快照与临时 zip 都在请求结束后清理。
 func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 	var req archiveRequest
 	if !decodeJSON(w, r, &req) {

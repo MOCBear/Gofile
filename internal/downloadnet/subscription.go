@@ -65,6 +65,12 @@ type storedSubscription struct {
 	raw       []byte
 }
 
+// Manager 保存订阅节点并负责把 Selection 解析为可用的代理连接。
+//
+// 订阅原文可能保存在钥匙串（通过 SecretRef 间接引用），也可能只存在内存；
+// 配置文件中只保存清洗后的节点元数据（不含代理凭据）。Manager 的
+// subscriptions 与配置字段由 mu 保护；ConfigureSecrets/ConfigureCore
+// 可在启动早期重新配置依赖。
 type Manager struct {
 	mu            sync.RWMutex
 	subscriptions map[string]storedSubscription
@@ -78,6 +84,9 @@ func NewManager() *Manager {
 	return &Manager{subscriptions: make(map[string]storedSubscription), coreEnabled: func() bool { return false }}
 }
 
+// ConfigureSecrets 注入凭据与配置存储，并从已保存的订阅记录恢复节点表。
+// 恢复时只校验记录 ID 与 Config 中的 ID 一致；节点原文若在钥匙串中，
+// 会在实际连接时按需读取并解析。
 func (m *Manager) ConfigureSecrets(store SecretStore, profileStore ProfileStore) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -99,12 +108,15 @@ func (m *Manager) ConfigureSecrets(store SecretStore, profileStore ProfileStore)
 	}
 }
 
+// Remove 从内存节点表移除订阅。调用方（服务层）负责同时清理 profiles 记录与钥匙串条目。
 func (m *Manager) Remove(identifier string) {
 	m.mu.Lock()
 	delete(m.subscriptions, identifier)
 	m.mu.Unlock()
 }
 
+// List 返回按 ID 排序的订阅快照，并对其中的节点按名称排序；
+// 不返回代理 URL/原始配置等敏感字段。
 func (m *Manager) List() []Subscription {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -136,6 +148,12 @@ func (m *Manager) ConfigureCore(core Core, enabled func() bool) {
 	}
 }
 
+// Import 拉取并解析订阅地址，保存节点后返回订阅摘要。
+//
+// 安全与限制：地址仅支持 http/https 且不能内嵌账号；请求不经过环境代理，
+// 限制重定向次数、响应头大小与 4 MiB 响应体；解析结果必须至少有一个节点。
+// 订阅数上限 16；原文不超过 1 MiB 且钥匙串可用时把原文写入钥匙串，
+// 配置文件仅保存清洗后的节点；否则原文只保存在当前进程内存。
 func (m *Manager) Import(ctx context.Context, address string) (Subscription, error) {
 	if len(address) > 8192 || strings.TrimSpace(address) != address {
 		return Subscription{}, errors.New("订阅地址无效")
@@ -230,6 +248,12 @@ func (m *Manager) Import(ctx context.Context, address string) (Subscription, err
 	return Subscription{ID: identifier, Nodes: storedNodes, CredentialStorage: storage}, nil
 }
 
+// Connect 根据 Selection 构造网络连接：
+//   - direct 返回直连连接；
+//   - manual 从 ProxyURL 或 SecretRef 取出手动代理地址；
+//   - subscription 查找订阅节点，优先从内存节点取，若记录带 SecretRef 则从钥匙串
+//     重新读取并解析原文以获取最新代理凭据；需要完整核心的节点会调用 proxycore.Start
+//     启动回环代理。连接失败不会回退为直连。
 func (m *Manager) Connect(ctx context.Context, selection Selection) (*Connection, error) {
 	if err := ValidateSelection(selection); err != nil {
 		return nil, err
@@ -320,6 +344,7 @@ func directProxyConnection(value string) (*Connection, error) {
 	return connection, nil
 }
 
+// Close 关闭所有由完整核心进程产生的连接，释放子进程与临时目录。
 func (m *Manager) Close() error {
 	m.mu.Lock()
 	subscriptions := m.subscriptions

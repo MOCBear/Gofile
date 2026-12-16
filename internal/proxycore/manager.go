@@ -25,6 +25,9 @@ type Status struct {
 	Version   string `json:"version"`
 }
 
+// Manager 管理完整订阅核心（Mihomo）的安装、启动与关闭。
+// installMu 串行化安装流程；mu 保护进程表与 closed 标志；
+// rootContext 在 Close 时取消，用于终止所有子进程。
 type Manager struct {
 	directory   string
 	releaseURL  string
@@ -47,6 +50,8 @@ type coreProcess struct {
 	closeErr  error
 }
 
+// NewManager 创建核心管理器并初始化根 context；directory 为核心可执行文件与
+// 临时运行目录所在目录。
 func NewManager(directory string) *Manager {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Manager{directory: directory, releaseURL: "https://api.github.com/repos/MetaCubeX/mihomo/releases/assets", rootContext: ctx, cancel: cancel, processes: make(map[*coreProcess]struct{})}
@@ -67,6 +72,10 @@ func (m *Manager) isClosed() bool {
 	return m.closed
 }
 
+// Start 为需要完整核心的节点启动一个独立的回环代理进程。
+// 它会校验节点标记、管理器状态与可执行文件，然后最多尝试 3 次启动；
+// 每次尝试使用随机端口与随机认证凭据，等待端口可连接后返回 Connection。
+// 调用方必须在使用完毕后 Close 返回的连接，或由 Manager.Close 统一清理。
 func (m *Manager) Start(ctx context.Context, node downloadnet.Node) (*downloadnet.Connection, error) {
 	if !node.RequiresCore || !node.Supported || node.Raw == nil {
 		return nil, errors.New("所选节点不需要或不能使用完整订阅核心")
@@ -91,6 +100,12 @@ func (m *Manager) Start(ctx context.Context, node downloadnet.Node) (*downloadne
 	return nil, fmt.Errorf("完整订阅核心启动失败: %w", lastErr)
 }
 
+// startOnce 启动单个核心进程并等待就绪。
+//
+// 配置强制 mixed-port 仅绑定 127.0.0.1、关闭 allow-lan/TUN/DNS/外部控制器与
+// 持久化选择，只包含所选节点与一条 MATCH 规则，并启用随机用户名密码认证。
+// 进程 stdout/stderr 被丢弃，避免占用管道；context 取消或 10 秒超时都会
+// 终止进程并删除运行目录。
 func (m *Manager) startOnce(ctx context.Context, node downloadnet.Node) (*downloadnet.Connection, error) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

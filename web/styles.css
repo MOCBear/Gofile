@@ -454,7 +454,7 @@ body[data-reduce-motion="true"] *, body[data-reduce-motion="true"] *::before, bo
 .settings-category span { color: var(--text-soft); font-size: 11px; line-height: 1.5; }
 .settings-category small { margin-top: auto; color: var(--accent); font-size: 10px; }
 .settings-detail-note { margin-bottom: 16px; }
-#settingsBack { width: auto; min-height: 32px; align-items: center; gap: 6px; margin: 0 0 16px; padding: 0 8px 0 0; }
+#settingsBack { width: auto; min-height: 32px; align-items: center; gap: 6px; margin: 0 0 16px; padding: 0 12px; }
 .settings-footer-actions { justify-content: space-between; }
 .onboarding-intro { margin: 0 0 18px; color: var(--text-soft); font-size: 12px; line-height: 1.7; }
 .onboarding-steps { display: grid; gap: 11px; }

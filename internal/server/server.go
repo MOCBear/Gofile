@@ -21,6 +21,7 @@ import (
 	"strings"
 	"time"
 
+	"gofile/internal/appearance"
 	"gofile/internal/archive"
 	"gofile/internal/downloadnet"
 	"gofile/internal/fsstore"
@@ -35,6 +36,8 @@ import (
 
 const requestHeader = "X-GoFile-Request"
 
+// Options 是 NewWithOptions 的启动配置；零值字段会回退到安全默认值，
+// 但监听非回环地址时的访问令牌由 main 强制要求。
 type Options struct {
 	Token            string
 	AllowedHosts     []string
@@ -42,33 +45,47 @@ type Options struct {
 	MaxDownloadBytes int64
 	DownloadCacheDir string
 	SettingsPath     string
+	AppearanceDir    string
 	ProxyCoreDir     string
 }
 
+// Server 聚合所有子系统的 HTTP 门面。mux 负责路由分发；
+// mysqlOps 是限制并发 MySQL 请求的容量为 2 的信号量；
+// 其余字段在启动时初始化后只读（偏好设置通过 settings.Manager 并发读取）。
 type Server struct {
-	store            *fsstore.Store
-	archive          *archive.SevenZip
-	remotes          *remote.Manager
-	tasks            *tasks.Manager
-	token            string
-	allowedHosts     map[string]struct{}
-	maxUploadBytes   int64
-	maxDownloadBytes int64
-	downloadCacheDir string
-	downloadNetwork  *downloadnet.Manager
-	proxyCore        *proxycore.Manager
-	secrets          *secrets.Service
-	profiles         *profiles.Store
-	mysql            *mysqlstore.Manager
-	preferences      *settings.Manager
-	mysqlOps         chan struct{}
-	mux              *http.ServeMux
+	store             *fsstore.Store
+	archive           *archive.SevenZip
+	remotes           *remote.Manager
+	tasks             *tasks.Manager
+	token             string
+	allowedHosts      map[string]struct{}
+	maxUploadBytes    int64
+	maxDownloadBytes  int64
+	downloadCacheDir  string
+	downloadNetwork   *downloadnet.Manager
+	proxyCore         *proxycore.Manager
+	secrets           *secrets.Service
+	profiles          *profiles.Store
+	mysql             *mysqlstore.Manager
+	preferences       *settings.Manager
+	appearance        *appearance.Manager
+	appearanceFetcher backgroundFetcher
+	mysqlOps          chan struct{}
+	mux               *http.ServeMux
 }
 
+// New 兼容旧调用方式的入口，等价于只提供 Token 的 NewWithOptions。
 func New(store *fsstore.Store, zipper *archive.SevenZip, remotes *remote.Manager, manager *tasks.Manager, token string, static fs.FS) *Server {
 	return NewWithOptions(store, zipper, remotes, manager, static, Options{Token: token})
 }
 
+// NewWithOptions 组装服务、初始化各子系统并注册路由。
+//
+// 初始化顺序：Host 白名单（空时默认仅允许本机地址）→ 大小限制默认值 →
+// 设置管理器（损坏时记录警告并使用默认值）→ MySQL 管理器（应用功能开关）→
+// 代理核心管理器（默认放在设置文件同级的 runtime/mihomo）→ 下载网络管理器 →
+// profiles（损坏时先隔离旧文件再重建，避免静默退化为内存存储）→ secrets。
+// profiles 恢复出的订阅会在 downloadnet.ConfigureSecrets 中加载。
 func NewWithOptions(store *fsstore.Store, zipper *archive.SevenZip, remotes *remote.Manager, manager *tasks.Manager, static fs.FS, options Options) *Server {
 	allowed := make(map[string]struct{})
 	for _, host := range options.AllowedHosts {
@@ -94,6 +111,14 @@ func NewWithOptions(store *fsstore.Store, zipper *archive.SevenZip, remotes *rem
 		slog.Warn("settings fallback", "error", err)
 	}
 	current := preferences.Get()
+	appearanceDir := options.AppearanceDir
+	if appearanceDir == "" && options.SettingsPath != "" {
+		appearanceDir = filepath.Join(filepath.Dir(options.SettingsPath), "appearance")
+	}
+	appearanceManager, appearanceErr := appearance.NewManager(appearanceDir)
+	if appearanceErr != nil {
+		slog.Warn("appearance fallback", "error", appearanceErr)
+	}
 	mysqlManager := mysqlstore.NewManager(current.MaxConnections)
 	mysqlManager.Configure(current.MySQLEnabled, current.MySQLWrites, current.AnalysisEnabled, current.MaxConnections)
 	coreDirectory := options.ProxyCoreDir
@@ -104,22 +129,44 @@ func NewWithOptions(store *fsstore.Store, zipper *archive.SevenZip, remotes *rem
 	downloadNetwork := downloadnet.NewManager()
 	downloadNetwork.ConfigureCore(core, func() bool { return preferences.Get().FullSubscriptionCore })
 	profileStore, profileErr := profiles.NewStore("")
+	profilesPath := ""
 	if options.SettingsPath != "" {
-		profileStore, profileErr = profiles.NewStore(filepath.Join(filepath.Dir(options.SettingsPath), "profiles.json"))
+		profilesPath = filepath.Join(filepath.Dir(options.SettingsPath), "profiles.json")
+		profileStore, profileErr = profiles.NewStore(profilesPath)
 	}
 	if profileErr != nil {
 		slog.Warn("profiles fallback", "error", profileErr)
+		// 配置文件损坏时先隔离旧文件再重新创建，避免退化为内存存储后把后续保存静默丢弃。
+		if profilesPath != "" {
+			quarantine := profilesPath + ".corrupt-" + time.Now().Format("20060102-150405")
+			if renameErr := os.Rename(profilesPath, quarantine); renameErr == nil {
+				slog.Warn("profiles quarantined", "backup", quarantine)
+				profileStore, profileErr = profiles.NewStore(profilesPath)
+			}
+		}
 	}
 	if profileStore == nil {
 		profileStore, _ = profiles.NewStore("")
 	}
 	secretService := secrets.NewService(nil, func() bool { return options.SettingsPath != "" && preferences.Get().KeyringEnabled })
 	downloadNetwork.ConfigureSecrets(secretService, profileStore)
-	s := &Server{store: store, archive: zipper, remotes: remotes, tasks: manager, token: options.Token, allowedHosts: allowed, maxUploadBytes: maxUpload, maxDownloadBytes: maxDownload, downloadCacheDir: options.DownloadCacheDir, downloadNetwork: downloadNetwork, proxyCore: core, secrets: secretService, profiles: profileStore, mysql: mysqlManager, preferences: preferences, mysqlOps: make(chan struct{}, 2), mux: http.NewServeMux()}
+	s := &Server{store: store, archive: zipper, remotes: remotes, tasks: manager, token: options.Token, allowedHosts: allowed, maxUploadBytes: maxUpload, maxDownloadBytes: maxDownload, downloadCacheDir: options.DownloadCacheDir, downloadNetwork: downloadNetwork, proxyCore: core, secrets: secretService, profiles: profileStore, mysql: mysqlManager, preferences: preferences, appearance: appearanceManager, appearanceFetcher: appearance.NewFetcher(), mysqlOps: make(chan struct{}, 2), mux: http.NewServeMux()}
 	s.routes(static)
 	return s
 }
 
+// ServeHTTP 是所有请求的安全入口与分发点。
+//
+// 请求顺序（任一步失败立即返回）：
+//  1. 注入 request ID、安全响应头（CSP 等），并注册 panic 恢复；
+//  2. 校验 Host 是否在允许列表，抵御 DNS rebinding；带 Origin 时校验同源，
+//     校验 Sec-Fetch-Site，抵御跨站请求；
+//  3. 可选 Bearer Token 校验：设置了 token 时除 /api/health 外的 /api 请求必须携带，
+//     使用常量时间比较；
+//  4. 对写 API 要求自定义头 X-GoFile-Request: 1，JSON 接口必须使用 application/json，
+//     作为额外的 CSRF 防护；
+//  5. MySQL 请求通过容量为 2 的信号量限流，满载返回 429；
+//  6. 交给 mux 并记录方法、路径与耗时。
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	requestID := randomID(8)
 	w.Header().Set("X-Request-ID", requestID)
@@ -174,6 +221,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	slog.Info("request", "requestID", requestID, "method", r.Method, "path", r.URL.Path, "duration", time.Since(start))
 }
 
+// authorized 校验 Authorization: Bearer <token>。token 为空时始终返回 false
+// （此情形下仅回环监听被允许，写请求仍受自定义头与同源检查保护）。
 func (s *Server) authorized(r *http.Request) bool {
 	if s.token == "" {
 		return false
@@ -183,6 +232,7 @@ func (s *Server) authorized(r *http.Request) bool {
 	return len(actual) == len(expected) && subtle.ConstantTimeCompare([]byte(actual), []byte(expected)) == 1
 }
 
+// validHost 判断请求 Host（含端口）是否在允许的主机列表中。
 func (s *Server) validHost(hostport string) bool {
 	host := normalizeHostname(hostport)
 	if host == "" {
@@ -192,6 +242,8 @@ func (s *Server) validHost(hostport string) bool {
 	return ok
 }
 
+// normalizeHostname 去掉端口/方括号、校验非法字符并转小写，
+// 用于 Host 与 Origin 比较前的规范化。
 func normalizeHostname(hostport string) string {
 	hostport = strings.TrimSpace(hostport)
 	if host, _, err := net.SplitHostPort(hostport); err == nil {
@@ -205,6 +257,8 @@ func normalizeHostname(hostport string) string {
 	return strings.ToLower(strings.TrimSuffix(hostport, "."))
 }
 
+// sameOrigin 比较 Origin 与当前请求的 Host/协议，并把默认端口规范化后比较；
+// 拒绝带用户信息、路径非空或协议不匹配的 Origin。
 func sameOrigin(r *http.Request) bool {
 	origin, err := url.Parse(r.Header.Get("Origin"))
 	if err != nil || origin.User != nil || origin.Host == "" || (origin.Path != "" && origin.Path != "/") {
@@ -240,6 +294,9 @@ func jsonEndpoint(r *http.Request) bool {
 	if r.URL.Path == "/api/file" || r.URL.Path == "/api/remote/file" || strings.HasPrefix(r.URL.Path, "/api/tasks/") {
 		return false
 	}
+	if r.Method == http.MethodPut && (r.URL.Path == "/api/appearance/backgrounds/current" || strings.HasPrefix(r.URL.Path, "/api/appearance/branding/")) {
+		return false
+	}
 	return r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodPatch
 }
 
@@ -248,6 +305,8 @@ func hasJSONContentType(value string) bool {
 	return err == nil && strings.EqualFold(mediaType, "application/json")
 }
 
+// routes 注册所有 REST API 路由与静态文件回退路由。Go 1.22+ ServeMux 的方法/路径
+// 模式限制了每个接口可用的 HTTP 方法；通配路由在处理器内部再按方法分支。
 func (s *Server) routes(static fs.FS) {
 	s.mux.HandleFunc("GET /api/health", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "archiveEngine": "ip7z/7zip", "rarCreate": false})
@@ -287,11 +346,20 @@ func (s *Server) routes(static fs.FS) {
 	s.mux.HandleFunc("GET /api/mysql/heatmap", s.handleMySQLHeatmap)
 	s.mux.HandleFunc("GET /api/mysql/distribution", s.handleMySQLDistribution)
 	s.mux.HandleFunc("/api/settings", s.handleSettings)
+	s.mux.HandleFunc("/api/appearance", s.handleAppearance)
+	s.mux.HandleFunc("POST /api/appearance/reset", s.handleAppearanceReset)
+	s.mux.HandleFunc("POST /api/appearance/backgrounds/fetch", s.handleAppearanceFetch)
+	s.mux.HandleFunc("/api/appearance/backgrounds/current", s.handleAppearanceCurrent)
+	s.mux.HandleFunc("/api/appearance/backgrounds/history/{id}/apply", s.handleAppearanceHistoryApply)
+	s.mux.HandleFunc("/api/appearance/backgrounds/history/{id}", s.handleAppearanceHistory)
+	s.mux.HandleFunc("/api/appearance/branding/{slot}", s.handleAppearanceBranding)
 	s.mux.HandleFunc("POST /api/profiles/{kind}/{id}/reconnect", s.handleProfileReconnect)
 	s.mux.HandleFunc("DELETE /api/profiles/{kind}/{id}", s.handleProfileDelete)
 	s.mux.Handle("/", http.FileServer(http.FS(static)))
 }
 
+// handleConfig 返回前端启动所需的配置：本地根路径、起始路径、
+// 支持的压缩/解压格式、文本预览与上传/下载大小限制。
 func (s *Server) handleConfig(w http.ResponseWriter, _ *http.Request) {
 	startPath := ""
 	if home, err := os.UserHomeDir(); err == nil {
@@ -336,6 +404,8 @@ func randomID(size int) string {
 	return hex.EncodeToString(buf)
 }
 
+// decodeJSON 解码单个 JSON 请求体（最多 64 KiB），拒绝未知字段与尾随内容。
+// 失败时已写入 400 响应并返回 false。
 func decodeJSON(w http.ResponseWriter, r *http.Request, target any) bool {
 	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10))
 	decoder.DisallowUnknownFields()
@@ -351,12 +421,15 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, target any) bool {
 	return true
 }
 
+// writeJSON 写入 JSON 响应；编码错误被忽略（响应头已发送）。
 func writeJSON(w http.ResponseWriter, status int, value any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(value)
 }
 
+// writeError 记录 5xx 错误日志并返回对外的错误 JSON；具体错误细节只通过
+// publicError 有选择地暴露，避免泄露文件系统路径、内部 URL 或驱动细节。
 func writeError(w http.ResponseWriter, err error, status int) {
 	if status >= 500 {
 		slog.Error("request failed", "error", err)
@@ -364,6 +437,9 @@ func writeError(w http.ResponseWriter, err error, status int) {
 	writeJSON(w, status, map[string]any{"error": publicError(err, status)})
 }
 
+// publicError 把内部错误映射为面向前端的安全消息：
+// 路径越界、冲突、不存在、权限、取消、超时、上传超限等映射为固定文案；
+// 归档错误与包含临时目录路径的错误也被隐藏；其余 4xx 消息直接返回。
 func publicError(err error, status int) string {
 	var maxBytes *http.MaxBytesError
 	if errors.As(err, &maxBytes) {
@@ -401,6 +477,8 @@ func publicError(err error, status int) string {
 	return message
 }
 
+// publicTaskError 在后台任务返回前把错误转换为安全文案，
+// 同时保留 errorStatus 对状态码的推导。
 func publicTaskError(err error) error {
 	if err == nil {
 		return nil
@@ -412,6 +490,7 @@ func methodNotAllowed(w http.ResponseWriter) {
 	writeError(w, errors.New("请求方法不支持"), http.StatusMethodNotAllowed)
 }
 
+// errorStatus 把内部错误映射为 HTTP 状态码，与 publicError 的映射保持一致。
 func errorStatus(err error) int {
 	var maxBytes *http.MaxBytesError
 	if errors.As(err, &maxBytes) {

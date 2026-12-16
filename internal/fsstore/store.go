@@ -28,6 +28,10 @@ type Store struct {
 	tree *os.Root
 }
 
+// New 打开本地管理根目录。
+// 先把 root 转为绝对路径并解析符号链接，确认目标存在且是目录，
+// 再通过 os.OpenRoot 创建受内核约束的根句柄。后续所有相对路径访问
+// 都以该真实目录为边界，不会因为根目录本身的别名而绕过包含检查。
 func New(root string) (*Store, error) {
 	abs, err := filepath.Abs(root)
 	if err != nil {
@@ -50,6 +54,10 @@ func New(root string) (*Store, error) {
 
 func (s *Store) Root() string { return s.root }
 
+// cleanRelative 把用户/协议传入的相对路径规范化为根内的本地相对路径。
+// 它拒绝 NUL 字节、".." 段、Unix 绝对路径和 Windows 盘符路径，
+// 将反斜杠视为分隔符并折叠 "." 与重复分隔符；空路径归一化为 "."。
+// 该函数只做词法处理，不访问磁盘，真正的越界检查由 Resolve/contained 完成。
 func cleanRelative(rel string) (string, error) {
 	if strings.ContainsRune(rel, '\x00') {
 		return "", ErrInvalidPath
@@ -106,6 +114,11 @@ func (s *Store) Resolve(rel string, mustExist bool) (string, error) {
 	return candidate, nil
 }
 
+// securePath 把相对路径安全解析为可直接传给 os.Root 的相对路径。
+// followFinal 决定是否跟随最终路径上的符号链接：
+//   - 读取/列目录时传 true，并验证解析结果仍在根目录内；
+//   - 写入/重命名/删除时传 false，只解析父目录，避免攻击者把最终目标
+//     替换成指向根外目录的符号链接后让操作跟随出去。
 func (s *Store) securePath(rel string, followFinal bool) (string, error) {
 	resolved, err := s.Resolve(rel, followFinal)
 	if err != nil {
@@ -118,6 +131,9 @@ func (s *Store) securePath(rel string, followFinal bool) (string, error) {
 	return cleanRelative(relative)
 }
 
+// contained 检查绝对路径 name 是否位于管理根目录内（或等于根目录本身）。
+// 使用 filepath.Rel 判断，拒绝 ".."、绝对结果和跨平台路径分隔符边界，
+// 是 Resolve 之后的第二道包含检查。
 func (s *Store) contained(name string) error {
 	rel, err := filepath.Rel(s.root, name)
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
@@ -126,6 +142,8 @@ func (s *Store) contained(name string) error {
 	return nil
 }
 
+// Relative 把根内的绝对路径转换为对外展示与接口使用的相对路径（使用 "/"）。
+// 不在根内的路径返回 ErrInvalidPath。
 func (s *Store) Relative(name string) (string, error) {
 	if err := s.contained(name); err != nil {
 		return "", err
@@ -140,6 +158,10 @@ func (s *Store) Relative(name string) (string, error) {
 	return filepath.ToSlash(rel), nil
 }
 
+// List 列出目录（rel）的一层子项，按“目录优先、名称不区分大小写”排序。
+// 每一项都会重新解析并做根内检查；无法安全访问的条目会被跳过而不是让
+// 整个目录列表失败。符号链接标记通过 Lstat 单独获取，文件 MIME 类型
+// 由扩展名推导。ctx 在遍历过程中被检查以支持大目录取消。
 func (s *Store) List(ctx context.Context, rel string) ([]model.Entry, error) {
 	clean, err := s.securePath(rel, true)
 	if err != nil {
@@ -195,6 +217,8 @@ func (s *Store) List(ctx context.Context, rel string) ([]model.Entry, error) {
 	return out, nil
 }
 
+// Stat 返回单个路径的元数据。目标存在性要求为真；
+// 目录判断使用跟随符号链接后的 Stat，同时用 Lstat 记录是否为符号链接。
 func (s *Store) Stat(rel string) (model.Entry, error) {
 	clean, err := s.securePath(rel, true)
 	if err != nil {
@@ -215,6 +239,8 @@ func (s *Store) Stat(rel string) (model.Entry, error) {
 	return model.Entry{Name: info.Name(), Path: rel, Directory: info.IsDir(), Size: info.Size(), ModTime: info.ModTime(), MIME: fileMIME(info.Name(), info.IsDir()), Symlink: linkInfo.Mode()&os.ModeSymlink != 0}, nil
 }
 
+// Open 打开一个普通文件用于下载或预览，同时返回其元数据。
+// 目录会被拒绝；如果路径本身是符号链接，返回的 Entry.Symlink 为 true。
 func (s *Store) Open(rel string) (*os.File, model.Entry, error) {
 	clean, err := s.securePath(rel, true)
 	if err != nil {
@@ -242,6 +268,8 @@ func (s *Store) Open(rel string) (*os.File, model.Entry, error) {
 	return f, entry, nil
 }
 
+// Mkdir 在根内创建单个目录（不递归创建父目录）。
+// 已存在返回 ErrConflict，路径最终目标不跟随符号链接。
 func (s *Store) Mkdir(rel string) error {
 	clean, err := s.securePath(rel, false)
 	if err != nil {
@@ -259,6 +287,7 @@ func (s *Store) Mkdir(rel string) error {
 	return nil
 }
 
+// CreateFile 独占创建一个空文件（O_EXCL），已存在时返回 ErrConflict。
 func (s *Store) CreateFile(rel string) error {
 	clean, err := s.securePath(rel, false)
 	if err != nil {
@@ -277,6 +306,12 @@ func (s *Store) CreateFile(rel string) error {
 	return f.Close()
 }
 
+// Write 把 r 的内容写入 rel。
+//
+// overwrite=false 时用 O_EXCL 独占创建，目标已存在返回 ErrConflict，
+// 失败时删除半成品。overwrite=true 时先在同目录写临时文件、fsync、关闭，
+// 最后通过 Rename 原子替换目标；目标为目录、符号链接或特殊文件时拒绝覆盖。
+// 覆盖路径上的 Rename 在 POSIX 语义下原子替换，避免读方看到截断的文件。
 func (s *Store) Write(rel string, r io.Reader, overwrite bool) error {
 	clean, err := s.securePath(rel, false)
 	if err != nil {
@@ -329,6 +364,9 @@ func (s *Store) Write(rel string, r io.Reader, overwrite bool) error {
 	return nil
 }
 
+// Delete 依次删除多个路径（目录为递归删除）。
+// 先对所有路径做安全检查并确认存在，再逐个 RemoveAll；
+// 任一路径非法或不存在时不会执行后面的删除。
 func (s *Store) Delete(paths []string) error {
 	if len(paths) == 0 {
 		return errors.New("未选择项目")
@@ -352,6 +390,8 @@ func (s *Store) Delete(paths []string) error {
 	return nil
 }
 
+// Rename 在根内重命名单个路径。源与目标都不跟随最终符号链接；
+// 目标已存在返回 ErrConflict，避免无意覆盖。
 func (s *Store) Rename(from, to string) error {
 	source, err := s.securePath(from, false)
 	if err != nil || source == "." {
@@ -372,6 +412,13 @@ func (s *Store) Rename(from, to string) error {
 	return s.tree.Rename(source, target)
 }
 
+// Transfer 把 sources 复制或移动到 destination 目录。
+//
+// conflict 支持 "rename"（默认，自动添加“副本”后缀）、"overwrite" 与 "error"。
+// 每个源都会检查：不能是根目录、必须存在、不能移动到自身内部。
+// 源与目标相同且为移动时直接跳过；复制到同一位置时按冲突策略生成副本。
+// 真正的复制通过 commitTransfer 在目标旁的暂存目录完成，成功后原子提交；
+// progress 在每个源处理完成后回调已完成数量。
 func (s *Store) Transfer(ctx context.Context, sources []string, destination, conflict string, move bool, progress func(int)) error {
 	if len(sources) == 0 {
 		return errors.New("未选择项目")
@@ -452,6 +499,10 @@ func pathWithin(source, target string) (bool, error) {
 	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)), nil
 }
 
+// resolveConflict 根据策略处理目标已存在的情况：
+// "rename"/"" 依次尝试“名字 副本”“名字 副本 2”…，最多 9999 次；
+// "overwrite" 直接返回原目标；“error” 返回 ErrConflict。
+// 目标不存在时原样返回。
 func (s *Store) resolveConflict(target, strategy string) (string, error) {
 	if _, err := s.tree.Lstat(target); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -489,6 +540,16 @@ func (s *Store) temporaryPath(parent, prefix string) (string, error) {
 	return filepath.Join(parent, prefix+hex.EncodeToString(buf)), nil
 }
 
+// commitTransfer 用“暂存目录 + 备份 + 重命名”实现带回滚的复制/移动提交。
+//
+// 步骤：
+//  1. 在目标父目录创建随机命名的暂存目录；
+//  2. 把源数据复制到 staging/payload（拒绝符号链接与特殊文件）；
+//  3. 若目标存在且允许覆盖，先把旧目标移动到 staging/backup；
+//  4. 把 payload 重命名为目标；失败则尝试把备份恢复回目标；
+//  5. 移动模式下最后删除源。目标提交完成后不再响应取消，避免报告失败但已覆盖目标。
+//
+// 暂存目录在函数返回时由 defer 清理，成功路径中它只含被替换的旧目标。
 func (s *Store) commitTransfer(ctx context.Context, source, target string, overwrite, move bool) error {
 	staging, err := s.temporaryPath(filepath.Dir(target), ".gofile-transfer-")
 	if err != nil {
@@ -526,9 +587,8 @@ func (s *Store) commitTransfer(ctx context.Context, source, target string, overw
 		return err
 	}
 	if move {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
+		// 目标已经完成重命名提交，此时不能再因取消而返回失败：
+		// 否则调用方会认为操作被中止，但目标实际已被覆盖。
 		if err := s.tree.RemoveAll(source); err != nil {
 			return err
 		}
@@ -536,6 +596,9 @@ func (s *Store) commitTransfer(ctx context.Context, source, target string, overw
 	return nil
 }
 
+// copyTreePath 递归复制根内路径，支持普通文件与目录，拒绝符号链接和特殊文件。
+// 目录先以 0700 创建，子项复制完成后再恢复源目录权限，避免只读目录阻断写入；
+// 文件先 O_EXCL 创建并复制、fsync 后关闭。ctx 在每一层与 copyContext 中检查。
 func (s *Store) copyTreePath(ctx context.Context, source, target string) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -548,7 +611,9 @@ func (s *Store) copyTreePath(ctx context.Context, source, target string) error {
 		return errors.New("不复制符号链接")
 	}
 	if info.IsDir() {
-		if err := s.tree.Mkdir(target, info.Mode().Perm()); err != nil {
+		// 先用可写权限创建目录，待子项复制完成后再恢复源目录权限。
+		// 直接按源权限创建会让 0555 等只读目录无法写入子项。
+		if err := s.tree.Mkdir(target, 0o700); err != nil {
 			return err
 		}
 		dir, err := s.tree.Open(source)
@@ -568,7 +633,7 @@ func (s *Store) copyTreePath(ctx context.Context, source, target string) error {
 				return err
 			}
 		}
-		return nil
+		return s.tree.Chmod(target, info.Mode().Perm())
 	}
 	if !info.Mode().IsRegular() {
 		return errors.New("不支持复制特殊文件")
@@ -593,6 +658,8 @@ func (s *Store) copyTreePath(ctx context.Context, source, target string) error {
 	return out.Close()
 }
 
+// copyContext 以 64 KiB 缓冲区在检查 context 的同时复制数据，
+// 返回已写入字节数；取消、读错误或写错误都会立即中止。
 func copyContext(ctx context.Context, dst io.Writer, src io.Reader) (int64, error) {
 	buf := make([]byte, 64*1024)
 	var written int64
@@ -617,6 +684,8 @@ func copyContext(ctx context.Context, dst io.Writer, src io.Reader) (int64, erro
 	}
 }
 
+// Search 在 rel 目录内做模糊搜索并最多返回 limit 个结果（默认 200，上限 1000）。
+// 查询为空或结果为空时返回空切片；底层使用 fuzzySearch 的流式批次做聚合。
 func (s *Store) Search(ctx context.Context, rel, query string, limit int) ([]model.Entry, error) {
 	base, err := s.securePath(rel, true)
 	if err != nil {
@@ -639,6 +708,8 @@ func (s *Store) Search(ctx context.Context, rel, query string, limit int) ([]mod
 	return result.Entries, nil
 }
 
+// mapNotExist 把底层 os.ErrNotExist 统一映射为 ErrNotFound，
+// 并把 os.Root 的越界错误映射为 ErrInvalidPath，便于上层统一映射 HTTP 状态。
 func mapNotExist(err error) error {
 	if errors.Is(err, os.ErrNotExist) {
 		return ErrNotFound

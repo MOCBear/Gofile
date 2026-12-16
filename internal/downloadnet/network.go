@@ -24,11 +24,16 @@ type Selection struct {
 	SecretRef      string `json:"secretRef,omitempty"`
 }
 
+// Core 是完整订阅核心管理器（proxycore）向 downloadnet 暴露的最小接口：
+// 为需要核心的节点启动一个带认证的回环代理，并在服务关闭时清理进程。
 type Core interface {
 	Start(context.Context, Node) (*Connection, error)
 	Close() error
 }
 
+// Connection 描述一次任务可用的代理连接。
+// HTTPProxy/SOCKSProxy 为 nil 表示直连；Fingerprint 把代理身份纳入续传缓存隔离键，
+// Label 用于任务进度消息；close 用于在任务结束或服务退出时关闭底层资源（如核心进程）。
 type Connection struct {
 	HTTPProxy   *url.URL
 	SOCKSProxy  *url.URL
@@ -39,14 +44,22 @@ type Connection struct {
 	closeErr    error
 }
 
+// DirectConnection 返回不使用任何代理的直连连接；它不会读取 HTTP_PROXY 等环境变量。
 func DirectConnection() *Connection {
 	return &Connection{Fingerprint: "", Label: "直连"}
 }
 
+// NewConnection 根据 HTTP 与 SOCKS5 代理 URL 构造连接，closeFn 在 Close 时调用一次。
 func NewConnection(httpProxy, socksProxy *url.URL, closeFn func() error) *Connection {
 	return &Connection{HTTPProxy: httpProxy, SOCKSProxy: socksProxy, Label: "完整订阅核心", close: closeFn}
 }
 
+// ValidateSelection 校验网络选择模式及组合：
+//   - direct 不能带任何代理/订阅字段；
+//   - manual 需要 ProxyURL 或 SecretRef 之一，且不能同时指定订阅节点；
+//   - subscription 必须同时提供订阅 ID 与节点 ID；
+//   - 手动 ProxyURL 必须能解析为 http/https/socks5 代理；
+//   - 所有字段都有长度上限。
 func ValidateSelection(selection Selection) error {
 	mode := selection.Mode
 	if mode == "" {
@@ -110,6 +123,8 @@ func parseProxyURL(value string, allowHTTP bool) (*url.URL, error) {
 	return parsed, nil
 }
 
+// ConfigureHTTP 按 Connection 的代理类型设置传输层。直连时显式清空 Proxy，
+// 确保不受环境变量影响；仅支持 http/https/socks5 代理方案。
 func (c *Connection) ConfigureHTTP(transport *http.Transport) error {
 	if c == nil {
 		c = DirectConnection()
@@ -150,10 +165,13 @@ func (c *Connection) SOCKS5Dialer() (proxy.ContextDialer, error) {
 	return contextDialer, nil
 }
 
+// UsesProxy 判断连接是否经过代理（HTTP 或 SOCKS5 任一存在）。
 func (c *Connection) UsesProxy() bool {
 	return c != nil && (c.HTTPProxy != nil || c.SOCKSProxy != nil)
 }
 
+// Close 幂等关闭连接持有的扩展资源（例如完整核心进程）；
+// 直连连接没有资源时为空操作。
 func (c *Connection) Close() error {
 	if c == nil || c.close == nil {
 		return nil

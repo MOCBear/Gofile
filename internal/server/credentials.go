@@ -27,6 +27,9 @@ type mysqlSecret struct {
 	Password string `json:"password,omitempty"`
 }
 
+// saveRemoteProfile 把远程连接的密码/私钥迁移到钥匙串，并把不含秘密的配置
+// 写入 profiles。钥匙串不可用或内容未落入钥匙串时不保存 profiles（避免留下
+// 缺少凭据、无法重连的配置），也返回未修改的 info。
 func (s *Server) saveRemoteProfile(info model.RemoteInfo, config remote.Config) model.RemoteInfo {
 	payload, _ := json.Marshal(remoteSecret{Password: config.Password, PrivateKey: config.PrivateKey})
 	reference, storage, err := s.secrets.Put(profileRemote, string(payload))
@@ -41,12 +44,12 @@ func (s *Server) saveRemoteProfile(info model.RemoteInfo, config remote.Config) 
 		return info
 	}
 	info.CredentialStorage = secrets.StorageKeyring
-	if connection, err := s.remotes.Get(info.ID); err == nil {
-		connection.CredentialStorage = secrets.StorageKeyring
-	}
+	s.remotes.SetCredentialStorage(info.ID, secrets.StorageKeyring)
 	return info
 }
 
+// saveMySQLProfile 与 saveRemoteProfile 类似，只把 MySQL 密码交给钥匙串，
+// 其余连接参数（不含密码）保存到 profiles。
 func (s *Server) saveMySQLProfile(info model.RemoteInfo, config mysqlstore.Config) model.RemoteInfo {
 	payload, _ := json.Marshal(mysqlSecret{Password: config.Password})
 	reference, storage, err := s.secrets.Put(profileMySQL, string(payload))
@@ -60,12 +63,14 @@ func (s *Server) saveMySQLProfile(info model.RemoteInfo, config mysqlstore.Confi
 		return info
 	}
 	info.CredentialStorage = secrets.StorageKeyring
-	if connection, err := s.mysql.Get(info.ID); err == nil {
-		connection.CredentialStorage = secrets.StorageKeyring
-	}
+	s.mysql.SetCredentialStorage(info.ID, secrets.StorageKeyring)
 	return info
 }
 
+// reconnectProfile 用已保存的 profiles 记录与钥匙串凭据重新连接。
+// 如果该 ID 当前已经连接，直接返回现有信息（不重复建立连接）；
+// profiles 记录缺失、秘密读取失败或凭据解析失败都会返回明确错误。
+// 凭据存储位置通过管理器的加锁 setter 更新，避免与 List 的数据竞争。
 func (s *Server) reconnectProfile(kind, identifier string) (model.RemoteInfo, error) {
 	if kind == profileRemote {
 		for _, info := range s.remotes.List() {
@@ -106,9 +111,7 @@ func (s *Server) reconnectProfile(kind, identifier string) (model.RemoteInfo, er
 			return model.RemoteInfo{}, err
 		}
 		info.CredentialStorage = secrets.StorageKeyring
-		if connection, err := s.remotes.Get(identifier); err == nil {
-			connection.CredentialStorage = secrets.StorageKeyring
-		}
+		s.remotes.SetCredentialStorage(identifier, secrets.StorageKeyring)
 		return info, nil
 	case profileMySQL:
 		var config mysqlstore.Config
@@ -125,15 +128,15 @@ func (s *Server) reconnectProfile(kind, identifier string) (model.RemoteInfo, er
 			return model.RemoteInfo{}, err
 		}
 		info.CredentialStorage = secrets.StorageKeyring
-		if connection, err := s.mysql.Get(identifier); err == nil {
-			connection.CredentialStorage = secrets.StorageKeyring
-		}
+		s.mysql.SetCredentialStorage(identifier, secrets.StorageKeyring)
 		return info, nil
 	default:
 		return model.RemoteInfo{}, errors.New("保存的位置类型无效")
 	}
 }
 
+// removeProfile 删除 profiles 记录及其钥匙串条目。先删记录再删秘密，
+// 若秘密删除失败会把记录恢复，避免出现“配置已删但钥匙串仍残留”的不一致。
 func (s *Server) removeProfile(kind, identifier string) error {
 	record, err := s.profiles.Get(kind, identifier)
 	if err != nil {
@@ -149,6 +152,8 @@ func (s *Server) removeProfile(kind, identifier string) error {
 	return nil
 }
 
+// remoteInfos 返回已连接位置与仅保存了配置的位置；保存的位置通过 ProfileInfo
+// 标记 Connected=false，并沿用配置中的协议/安全信息展示。
 func (s *Server) remoteInfos() []model.RemoteInfo {
 	infos := s.remotes.List()
 	connected := make(map[string]struct{}, len(infos))
@@ -167,6 +172,7 @@ func (s *Server) remoteInfos() []model.RemoteInfo {
 	return infos
 }
 
+// mysqlInfos 返回已连接与仅保存配置的 MySQL 位置。
 func (s *Server) mysqlInfos() []model.RemoteInfo {
 	infos := s.mysql.List()
 	connected := make(map[string]struct{}, len(infos))

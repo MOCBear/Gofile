@@ -12,6 +12,8 @@ import (
 	"sync"
 )
 
+// Record 是 profiles.json 中的一条远程位置记录：Kind/ID 定位，
+// SecretRef 指向 secrets 中的钥匙串条目，Config 为不含秘密的连接配置 JSON。
 type Record struct {
 	Kind      string          `json:"kind"`
 	ID        string          `json:"id"`
@@ -24,12 +26,19 @@ type diskFormat struct {
 	Records []Record `json:"records"`
 }
 
+// Store 是一个并发安全的远程位置记录仓库。path 为空时只保存在内存中，
+// 适合测试或配置不可用的降级场景；文件写入采用原子替换。
 type Store struct {
 	mu      sync.RWMutex
 	path    string
 	records map[string]Record
 }
 
+// NewStore 打开或创建配置文件。
+//
+// 文件不存在时返回空仓库；读取失败、超过 2 MiB、JSON 损坏/含未知字段/尾随内容、
+// 版本不支持或任一记录校验失败都会返回错误，调用方需要显式处理（服务层会先尝试
+// 隔离损坏文件再重新创建）。空路径返回纯内存仓库且不报错。
 func NewStore(path string) (*Store, error) {
 	store := &Store{path: path, records: make(map[string]Record)}
 	if path == "" {
@@ -67,6 +76,8 @@ func NewStore(path string) (*Store, error) {
 	return store, nil
 }
 
+// Add 新增或替换一条记录，并立即持久化。写入失败时回滚内存状态；
+// 记录会在变更前经 validateRecord 校验，拒绝包含秘密字段的 Config。
 func (s *Store) Add(record Record) error {
 	if err := validateRecord(record); err != nil {
 		return err
@@ -87,6 +98,7 @@ func (s *Store) Add(record Record) error {
 	return nil
 }
 
+// Get 按类型与 ID 读取记录；不存在返回 os.ErrNotExist。
 func (s *Store) Get(kind, id string) (Record, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -97,6 +109,7 @@ func (s *Store) Get(kind, id string) (Record, error) {
 	return record, nil
 }
 
+// Delete 删除记录并持久化；持久化失败时恢复内存中的原记录。
 func (s *Store) Delete(kind, id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -113,6 +126,7 @@ func (s *Store) Delete(kind, id string) error {
 	return nil
 }
 
+// List 返回指定类型的记录快照（顺序不保证）。
 func (s *Store) List(kind string) []Record {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -125,6 +139,8 @@ func (s *Store) List(kind string) []Record {
 	return records
 }
 
+// saveLocked 以 0600 临时文件 + fsync + rename 原子写入全部记录。
+// 空路径直接成功（内存模式）。
 func (s *Store) saveLocked() error {
 	if s.path == "" {
 		return nil
@@ -164,6 +180,8 @@ func (s *Store) saveLocked() error {
 	return os.Rename(name, s.path)
 }
 
+// validateRecord 校验记录的字段长度、Config 为合法 JSON，并递归拒绝
+// password/privateKey/proxyUrl/raw/secret 等非空秘密字段。
 func validateRecord(record Record) error {
 	if record.Kind == "" || record.ID == "" || len(record.Kind) > 32 || len(record.ID) > 128 || len(record.SecretRef) > 128 || len(record.Config) > 512<<10 {
 		return errors.New("远程位置配置字段无效")

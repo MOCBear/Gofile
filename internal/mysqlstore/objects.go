@@ -46,6 +46,9 @@ type Relation struct {
 	ReferencedColumn string `json:"referencedColumn"`
 }
 
+// quoteIdentifier 安全引用 MySQL 标识符：拒绝空名、超过 64 个 rune、包含点号
+// 或控制字符的名称，并把反引号写成双反引号后再包裹在反引号中。
+// 因此无法通过数据库/表/列名传入任意 SQL 片段。
 func quoteIdentifier(name string) (string, error) {
 	if name == "" || utf8.RuneCountInString(name) > 64 || strings.Contains(name, ".") {
 		return "", errors.New("MySQL 标识符无效或过长")
@@ -58,6 +61,8 @@ func quoteIdentifier(name string) (string, error) {
 	return "`" + strings.ReplaceAll(name, "`", "``") + "`", nil
 }
 
+// qualifiedTable 把数据库名与表名分别引用后拼成 `db`.`table`，
+// 任一标识符非法都会返回错误。
 func qualifiedTable(database, table string) (string, error) {
 	db, err := quoteIdentifier(database)
 	if err != nil {
@@ -70,6 +75,7 @@ func qualifiedTable(database, table string) (string, error) {
 	return db + "." + tbl, nil
 }
 
+// pageLimit 规范分页大小：默认 100，最大 200，非正值回退到 100。
 func pageLimit(limit int) int {
 	if limit <= 0 {
 		return 100
@@ -80,6 +86,7 @@ func pageLimit(limit int) int {
 	return limit
 }
 
+// Databases 分页列出当前账号可见的数据库（按名称排序，多取 1 条判断是否还有下一页）。
 func (c *Connection) Databases(ctx context.Context, cursor, limit int) ([]Object, string, error) {
 	limit = pageLimit(limit)
 	if cursor < 0 {
@@ -106,6 +113,7 @@ func (c *Connection) Databases(ctx context.Context, cursor, limit int) ([]Object
 	return objects, next, rows.Err()
 }
 
+// Tables 分页列出指定数据库中可见的表/视图/引擎与估算行数、大小信息。
 func (c *Connection) Tables(ctx context.Context, database string, cursor, limit int) ([]Object, string, error) {
 	if _, err := quoteIdentifier(database); err != nil {
 		return nil, "", err
@@ -132,6 +140,7 @@ func (c *Connection) Tables(ctx context.Context, database string, cursor, limit 
 	return objects, next, rows.Err()
 }
 
+// Metadata 读取表最多 100 列的列名、类型、可空性、默认值、主键标记、额外属性与顺序。
 func (c *Connection) Metadata(ctx context.Context, database, table string) ([]Column, error) {
 	if _, err := qualifiedTable(database, table); err != nil {
 		return nil, err
@@ -161,6 +170,9 @@ func (c *Connection) Metadata(ctx context.Context, database, table string) ([]Co
 	return columns, rows.Err()
 }
 
+// Rows 分页读取表数据。查询按主键列排序（有主键时）以保证分页稳定；
+// 每页最多 200 行，多取 1 行计算 HasMore/NextCursor。
+// 单元格经 normalizeCell 规范化，超长文本/二进制截断到 64 KiB 并标记 truncated。
 func (c *Connection) Rows(ctx context.Context, database, table string, cursor, limit int) (RowsPage, error) {
 	if _, err := qualifiedTable(database, table); err != nil {
 		return RowsPage{}, err
@@ -198,6 +210,9 @@ func (c *Connection) Rows(ctx context.Context, database, table string, cursor, l
 	return RowsPage{Columns: columns, Rows: values, HasMore: hasMore, NextCursor: next}, nil
 }
 
+// readRows 读取结果集最多 limit 行，若还存在下一行则返回 hasMore=true；
+// 每个单元格先复制到 any 指针再扫描，最后统一规范化。结尾检查 rows.Err() 以
+// 避免驱动中断时把部分结果当成功。
 func readRows(rows *sql.Rows, limit int) ([][]any, bool, error) {
 	columns, err := rows.Columns()
 	if err != nil {
@@ -228,6 +243,12 @@ func readRows(rows *sql.Rows, limit int) ([][]any, bool, error) {
 	return out, false, rows.Err()
 }
 
+// normalizeCell 把数据库值转换为可 JSON 序列化的形式：
+//   - nil 保持为 nil；
+//   - 合法 UTF-8 的 []byte 转为字符串（超过 64 KiB 截断并标记）；
+//   - 非 UTF-8 二进制转为 base64 包装（超过 64 KiB 截断并标记）；
+//   - time.Time 转为 RFC3339Nano 字符串；
+//   - NaN/Inf 浮点数返回错误，避免 JSON 编码失败。
 func normalizeCell(value any) (any, error) {
 	switch cell := value.(type) {
 	case nil:
@@ -256,6 +277,7 @@ func normalizeCell(value any) (any, error) {
 	}
 }
 
+// Relations 读取数据库中所有外键关系（最多返回 300 条），用于前端关系图。
 func (c *Connection) Relations(ctx context.Context, database string) ([]Relation, error) {
 	if _, err := quoteIdentifier(database); err != nil {
 		return nil, err

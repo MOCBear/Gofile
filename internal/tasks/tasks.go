@@ -24,6 +24,8 @@ var ErrTooMany = errors.New("任务等待队列已满，请稍后重试")
 
 type Operation func(context.Context, string) error
 
+// Task 是任务对外的只读快照结构；内部还保存 context、取消函数与待执行操作。
+// 这些内部字段不会被 snapshot 复制到 API 响应中。
 type Task struct {
 	ID        string    `json:"id"`
 	Kind      string    `json:"kind"`
@@ -38,6 +40,10 @@ type Task struct {
 	operation Operation
 }
 
+// Manager 是有界后台任务队列。
+//
+// 所有字段均由 mu 保护；queue 为等待中的任务（FIFO），running 为当前运行数，
+// 上限分别为 maxRunning、maxWaiting（默认 32）与 maxFinished（默认 64）。
 type Manager struct {
 	mu          sync.RWMutex
 	tasks       map[string]*Task
@@ -48,8 +54,10 @@ type Manager struct {
 	maxWaiting  int
 }
 
+// NewManager 使用单并发与保留 64 个终态任务的默认配置创建管理器。
 func NewManager() *Manager { return NewManagerWithLimits(1, 64) }
 
+// NewManagerWithLimits 创建自定义管理器；非正的上限回退到默认值（1 并发、64 历史）。
 func NewManagerWithLimits(maxRunning, maxFinished int) *Manager {
 	if maxRunning <= 0 {
 		maxRunning = 1
@@ -60,6 +68,8 @@ func NewManagerWithLimits(maxRunning, maxFinished int) *Manager {
 	return &Manager{tasks: make(map[string]*Task), maxRunning: maxRunning, maxFinished: maxFinished, maxWaiting: 32}
 }
 
+// newTask 分配随机 ID、创建可取消 context 并初始化排队状态的任务。
+// 随机数失败时返回错误，不生成可能冲突的 ID。
 func newTask(kind, message string) (*Task, error) {
 	idBytes := make([]byte, 12)
 	if _, err := rand.Read(idBytes); err != nil {
@@ -70,6 +80,10 @@ func newTask(kind, message string) (*Task, error) {
 	return &Task{ID: hex.EncodeToString(idBytes), Kind: kind, Message: message, Status: Queued, CreatedAt: now, UpdatedAt: now, ctx: ctx, cancel: cancel}, nil
 }
 
+// Enqueue 把操作放入 FIFO 等待队列，返回任务快照。
+// 等待队列达到 maxWaiting 时返回 ErrTooMany 并取消刚创建的 context；
+// 入队后会立即尝试调度空闲运行槽位。任务上下文与调用方请求上下文分离，
+// 因此 HTTP 请求结束后后台任务仍可继续，直到被显式取消或完成。
 func (m *Manager) Enqueue(kind, message string, operation Operation) (Task, error) {
 	t, err := newTask(kind, message)
 	if err != nil {
@@ -88,6 +102,9 @@ func (m *Manager) Enqueue(kind, message string, operation Operation) (Task, erro
 	return snapshot(t), nil
 }
 
+// New 创建并立即启动一个任务，不进入队列。
+// 当前运行数已达 maxRunning 时返回 ErrTooMany；成功时任务直接处于 Running，
+// 调用方需要在操作结束时调用 Finish。
 func (m *Manager) New(kind, message string) (*Task, context.Context, error) {
 	t, err := newTask(kind, message)
 	if err != nil {
@@ -105,6 +122,9 @@ func (m *Manager) New(kind, message string) (*Task, context.Context, error) {
 	return t, t.ctx, nil
 }
 
+// scheduleLocked 在持锁状态下把等待队列中的任务逐个放入空闲槽位。
+// 已取消或状态不再是 Queued 的任务会被跳过；每个任务在独立 goroutine 中执行，
+// 完成后由 run 调用 Finish 归还槽位并触发下一轮调度。
 func (m *Manager) scheduleLocked() {
 	for m.running < m.maxRunning && len(m.queue) > 0 {
 		t := m.queue[0]
@@ -119,11 +139,14 @@ func (m *Manager) scheduleLocked() {
 	}
 }
 
+// run 执行任务操作并把结果交给 Finish；操作函数必须响应传入的 context 取消。
 func (m *Manager) run(t *Task) {
 	err := t.operation(t.ctx, t.ID)
 	m.Finish(t.ID, err)
 }
 
+// Update 更新运行中任务的消息与进度。消息截断到 512 个 rune，
+// 进度只接受 0–100（负数或超界值被忽略），并刷新 UpdatedAt。
 func (m *Manager) Update(id, message string, progress float64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -142,6 +165,10 @@ func (m *Manager) Update(id, message string, progress float64) {
 	}
 }
 
+// Finish 结束运行中的任务：Canceled context 优先判定为取消，
+// 否则按 err 设置 Failed/Succeeded（成功强制进度 100）。
+// 完成后清理内部 context/操作引用、淘汰超额终态任务并调度下一个等待任务。
+// 对不存在或非运行态任务调用是安全的空操作。
 func (m *Manager) Finish(id string, err error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -170,6 +197,7 @@ func (m *Manager) Finish(id string, err error) {
 	m.scheduleLocked()
 }
 
+// evictFinishedLocked 只保留最近的 maxFinished 个终态任务，按 UpdatedAt 淘汰最旧的。
 func (m *Manager) evictFinishedLocked() {
 	finished := make([]*Task, 0, len(m.tasks))
 	for _, task := range m.tasks {
@@ -186,6 +214,7 @@ func (m *Manager) evictFinishedLocked() {
 	}
 }
 
+// Get 返回指定任务的状态快照。
 func (m *Manager) Get(id string) (Task, bool) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -196,6 +225,7 @@ func (m *Manager) Get(id string) (Task, bool) {
 	return snapshot(t), true
 }
 
+// List 返回所有任务的状态快照，按创建时间从新到旧排序。
 func (m *Manager) List() []Task {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -207,6 +237,9 @@ func (m *Manager) List() []Task {
 	return out
 }
 
+// Cancel 请求取消任务：排队中的任务直接变为 Cancelled 并从队列移除；
+// 运行中的任务只调用其 context 取消函数，由操作函数自行退出并在 Finish 中落状态。
+// 任务不存在返回 false；已完成任务调用取消无影响并返回 true。
 func (m *Manager) Cancel(id string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -237,6 +270,8 @@ func (m *Manager) Cancel(id string) bool {
 	return true
 }
 
+// Close 取消所有排队与运行中的任务，用于服务优雅退出；
+// 它不会等待任务 goroutine 结束，调用方应结合其他资源关闭顺序使用。
 func (m *Manager) Close() {
 	m.mu.Lock()
 	defer m.mu.Unlock()

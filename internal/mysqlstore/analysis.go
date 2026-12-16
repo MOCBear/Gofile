@@ -68,6 +68,10 @@ func analysisSample(size int) int {
 	return size
 }
 
+// Profile 对表做有界样本分析：先读取表对象信息与列元数据，
+// 对每列统计样本数、NULL 数、去重数、最小/最大值与数值均值，
+// 再计算 Top 10 取值；数值列生成 10 桶直方图，日期/时间列生成按月趋势。
+// 采样通过 LIMIT（默认 5000，最大 5000）完成，因此结果仅代表样本而非全量结论。
 func (c *Connection) Profile(ctx context.Context, database, table string, sampleSize int) (TableProfile, error) {
 	sampleSize = analysisSample(sampleSize)
 	tableName, err := qualifiedTable(database, table)
@@ -123,6 +127,10 @@ func (c *Connection) Profile(ctx context.Context, database, table string, sample
 			}
 			item.Top = append(item.Top, ValueCount{Value: normalized, Count: float64(count)})
 		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return TableProfile{}, PublicError(err)
+		}
 		if err := rows.Close(); err != nil {
 			return TableProfile{}, err
 		}
@@ -157,6 +165,9 @@ func isDateType(value string) bool {
 	return strings.Contains(value, "date") || strings.Contains(value, "time") || strings.Contains(value, "year")
 }
 
+// sampleBuckets 从表列中采样生成直方图或时间趋势：
+// 数值列按最小/最大值等宽分 10 桶（全相等时合并为一桶），
+// 非数值列截取前 7 个字符按月聚合，最终保留最后 30 个标签。
 func (c *Connection) sampleBuckets(ctx context.Context, tableName, columnName, columnType string, sampleSize int, numeric bool) ([]Bucket, error) {
 	rows, err := c.db.QueryContext(ctx, "SELECT "+columnName+" FROM "+tableName+" WHERE "+columnName+" IS NOT NULL LIMIT ?", sampleSize)
 	if err != nil {
@@ -236,8 +247,10 @@ func (c *Connection) sampleBuckets(ctx context.Context, tableName, columnName, c
 	return buckets, rows.Err()
 }
 
+// Heatmap 计算 X×Y 二维计数/求和/均值热力图，最多 625 个单元格；
+// 超过 25×25 时返回错误提示增加过滤条件。
 func (c *Connection) Heatmap(ctx context.Context, req AnalysisRequest) ([]HeatmapCell, error) {
-	if err := c.validateAnalysisColumns(req.Database, req.Table, req.X, req.Y, req.Metric, req.MetricColumn); err != nil {
+	if err := c.validateAnalysisColumns(ctx, req.Database, req.Table, req.X, req.Y, req.Metric, req.MetricColumn); err != nil {
 		return nil, err
 	}
 	x, _ := quoteIdentifier(req.X)
@@ -279,11 +292,16 @@ func (c *Connection) Heatmap(ctx context.Context, req AnalysisRequest) ([]Heatma
 	return cells, rows.Err()
 }
 
+// Distribution 计算分类分布（最多前 8 个分类），其余归入“其他”；
+// 指标支持 count/sum，样本大小仍受 analysisSample 限制。
 func (c *Connection) Distribution(ctx context.Context, req AnalysisRequest) ([]ValueCount, error) {
 	if req.Category == "" {
 		req.Category = req.X
 	}
-	if err := c.validateAnalysisColumns(req.Database, req.Table, req.Category, req.Category, req.Metric, req.MetricColumn); err != nil {
+	if req.Metric == "avg" {
+		return nil, errors.New("分布图不支持 avg 指标")
+	}
+	if err := c.validateAnalysisColumns(ctx, req.Database, req.Table, req.Category, req.Category, req.Metric, req.MetricColumn); err != nil {
 		return nil, err
 	}
 	category, _ := quoteIdentifier(req.Category)
@@ -336,14 +354,16 @@ func (c *Connection) Distribution(ctx context.Context, req AnalysisRequest) ([]V
 	return values, rows.Err()
 }
 
-func (c *Connection) validateAnalysisColumns(database, table, x, y, metric, metricColumn string) error {
+// validateAnalysisColumns 校验分析请求的 X/Y/分类/指标列都存在于表元数据中，
+// 且 sum/avg 指标必须指向数值类型列。
+func (c *Connection) validateAnalysisColumns(ctx context.Context, database, table, x, y, metric, metricColumn string) error {
 	if metric == "" {
 		metric = "count"
 	}
 	if metric != "count" && metric != "sum" && metric != "avg" {
 		return errors.New("分析指标无效")
 	}
-	metadata, err := c.Metadata(context.Background(), database, table)
+	metadata, err := c.Metadata(ctx, database, table)
 	if err != nil {
 		return err
 	}
@@ -366,4 +386,5 @@ func (c *Connection) validateAnalysisColumns(database, table, x, y, metric, metr
 	return nil
 }
 
+// AnalysisTimeout 返回数据分析请求的默认超时时间（60 秒）。
 func AnalysisTimeout() time.Duration { return 60 * time.Second }

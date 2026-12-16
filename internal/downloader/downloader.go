@@ -37,6 +37,12 @@ type Request struct {
 
 type Progress func(message string, percent float64)
 
+// Validate 校验下载请求的基本约束：
+//   - 链接、保存目录与文件名长度上限；
+//   - 分片数只能为 1–8（省略表示自动）；
+//   - 仅接受 http/https/magnet，http 必须有主机名，magnet 必须有 xt；
+//   - 链接不能内嵌账号，文件名不能为 "."、".." 或包含路径分隔符/控制字符；
+//   - 网络选择由 downloadnet.ValidateSelection 校验。
 func Validate(req Request) error {
 	if len(req.URL) > 8192 || len(req.Name) > 4096 || len(req.Destination) > 4096 {
 		return errors.New("下载链接或保存路径过长")
@@ -74,10 +80,16 @@ func Validate(req Request) error {
 	return nil
 }
 
+// Download 是不带断点续传缓存的便捷入口，等价于 cacheDir 为空的 DownloadWithCache。
 func Download(ctx context.Context, store *fsstore.Store, req Request, maxBytes int64, progress Progress) error {
 	return DownloadWithCache(ctx, store, req, maxBytes, "", progress)
 }
 
+// DownloadWithCache 是下载任务的总入口。
+//
+// 它检查大小上限、包装代理提示、校验请求，并按 URL scheme 分流到 BT 或 HTTP。
+// HTTP 路径会使用 cacheDir（为空时取默认用户缓存目录）做断点续传与分片；
+// 所有错误都不会把未完成内容提交到 store。progress 为空时使用空实现。
 func DownloadWithCache(ctx context.Context, store *fsstore.Store, req Request, maxBytes int64, cacheDir string, progress Progress) error {
 	if maxBytes <= 0 || maxBytes > 1<<62 {
 		return errors.New("下载大小限制无效")
@@ -101,6 +113,18 @@ func DownloadWithCache(ctx context.Context, store *fsstore.Store, req Request, m
 	return downloadHTTP(ctx, store, req, maxBytes, cacheDir, progress)
 }
 
+// downloadHTTPSequential 用单连接（或从缓存恢复的单连接）下载 HTTP 内容。
+//
+// 流程：
+//  1. 打开该请求对应的续传缓存，若缓存偏移量已超过上限直接拒绝；
+//  2. 构建受代理配置控制的 HTTP 客户端，重定向只允许 http/https 且无内嵌账号；
+//  3. 有偏移量时发送 Range 与 If-Range；服务器返回 200 表示不支持续传，
+//     返回 206 时严格校验 Content-Range 起点与长度，416 时在远端长度恰等于
+//     本地偏移时直接提交已完成缓存；
+//  4. 响应提供强校验器且满足自动分片条件时切换到分片下载；
+//  5. 流式写入缓存并检查总长度、上限与取消，最后通过 commitCache 原子导入存储。
+//
+// 缓存写入过程中会把进度与校验信息落盘，失败后保留供下次续传。
 func downloadHTTPSequential(ctx context.Context, store *fsstore.Store, req Request, maxBytes int64, cacheDir string, progress Progress) error {
 	cache, err := newResumeCache(cacheDir, req)
 	if err != nil {
@@ -244,6 +268,13 @@ func downloadHTTPSequential(ctx context.Context, store *fsstore.Store, req Reque
 		_ = cache.save()
 		return closeErr
 	}
+	// 响应没有 Content-Length 时 total 为 -1，无法用 total 判断是否超限。
+	// LimitedReader 的 N 恰好耗尽说明达到了 maxBytes+1 的读取上限，
+	// 此时内容已被截断，必须报错而不能提交这个不完整的缓存文件。
+	if total < 0 && limited.N <= 0 {
+		_ = cache.save()
+		return ErrTooLarge
+	}
 	if total >= 0 && cache.Offset != total {
 		_ = cache.save()
 		return errors.New("下载内容不完整，可继续续传")
@@ -254,6 +285,9 @@ func downloadHTTPSequential(ctx context.Context, store *fsstore.Store, req Reque
 	return commitCache(ctx, store, cache, req, progress)
 }
 
+// commitCache 把已完成且校验通过的缓存文件导入目标目录。
+// 使用 store.Write 的非覆盖模式，目标同名时返回冲突而不会静默替换；
+// 导入成功后清理缓存文件与元数据，失败则保留缓存以便重试。
 func commitCache(ctx context.Context, store *fsstore.Store, cache *resumeCache, req Request, progress Progress) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -275,6 +309,9 @@ func commitCache(ctx context.Context, store *fsstore.Store, cache *resumeCache, 
 	return nil
 }
 
+// responseFilename 从 Content-Disposition 的 filename 参数或响应 URL 的
+// 最后一段推导保存文件名；无法得到有效名称时回退为 download-<时间戳>。
+// 推导结果会清洗控制字符和路径分隔符，但仍需由调用方通过 Validate 再次确认。
 func responseFilename(response *http.Response) string {
 	if disposition := response.Header.Get("Content-Disposition"); disposition != "" {
 		if _, params, err := mime.ParseMediaType(disposition); err == nil {
@@ -289,6 +326,8 @@ func responseFilename(response *http.Response) string {
 	return "download-" + strconv.FormatInt(time.Now().Unix(), 10)
 }
 
+// cleanDerivedName 清洗从远端推导的文件名：解码 URL 转义、把反斜杠转为
+// 分隔符后取最后一段、去掉控制字符与首尾空白，"." 与 "/" 视为无效名。
 func cleanDerivedName(name string) string {
 	if decoded, err := url.PathUnescape(name); err == nil {
 		name = decoded
@@ -306,6 +345,9 @@ func cleanDerivedName(name string) string {
 	}, name))
 }
 
+// copyWithProgress 以 64 KiB 缓冲区复制数据，并最多每 250ms 回调一次百分比。
+// total<=0 时只写入不计算进度。它会处理短写（io.ErrShortWrite），
+// 并在每个读循环检查 context 取消。
 func copyWithProgress(ctx context.Context, destination io.Writer, source io.Reader, total int64, progress func(float64)) (int64, error) {
 	buffer := make([]byte, 64*1024)
 	var written int64
@@ -359,6 +401,8 @@ func (d *torrentSOCKSDialer) DialContext(ctx context.Context, network, address s
 	return d.dialer.DialContext(ctx, network, address)
 }
 
+// downloadMagnet 校验 BT 代理限制后启动 Magnet 下载。
+// BT 仅支持 SOCKS5 代理；代理模式不会回退到直连。
 func downloadMagnet(ctx context.Context, store *fsstore.Store, req Request, maxBytes int64, progress Progress) error {
 	if req.Connection.UsesProxy() && req.Connection.SOCKSProxy == nil {
 		return errors.New("BT 实验代理仅支持 SOCKS5，不会回退到直连")
@@ -366,6 +410,16 @@ func downloadMagnet(ctx context.Context, store *fsstore.Store, req Request, maxB
 	return downloadMagnetConfigured(ctx, store, req, maxBytes, progress, nil)
 }
 
+// downloadMagnetConfigured 使用低内存配置运行 BT 下载。
+//
+// 关键约束：
+//   - 客户端 DataDir 为私有临时目录，下载完成后关闭客户端并把内容导入 store；
+//   - 限制连接数、半开连接、peer 水位、待处理握手与未验证字节，并按分片选项调整；
+//   - 代理模式关闭 DHT、uTP、传入连接，Tracker/peer/HTTP 均经 SOCKS5 代理；
+//   - 获取元数据最多等待 10 分钟，检查总大小、piece 长度、文件名与路径安全；
+//   - 每个文件路径都拒绝绝对路径、盘符与 ".."，并校验总量不超过 maxBytes。
+//
+// 下载过程中每 500ms 更新进度，完成后再次检查 context 再导入。
 func downloadMagnetConfigured(ctx context.Context, store *fsstore.Store, req Request, maxBytes int64, progress Progress, configure func(*torrent.Client, *torrent.Torrent)) error {
 	temporary, err := os.MkdirTemp("", ".gofile-bt-download-*")
 	if err != nil {
@@ -507,6 +561,9 @@ complete:
 	return store.ImportPath(ctx, source, path.Join(req.Destination, name))
 }
 
+// validateTorrentFiles 校验 BT 元数据中的文件列表：数量上限 2048、
+// 每个文件路径必须是相对且安全的路径（拒绝空段、".."、绝对路径与盘符），
+// 文件总长度不得超过 maxBytes，并防止累加溢出。
 func validateTorrentFiles(item *torrent.Torrent, maxBytes int64) error {
 	files := item.Files()
 	if len(files) == 0 {
@@ -537,6 +594,9 @@ func validateTorrentFiles(item *torrent.Torrent, maxBytes int64) error {
 	return nil
 }
 
+// torrentSourcePath 定位 BT 下载完成后在临时目录中的源路径：
+// 单文件 torrent 使用文件自身路径，多文件使用 torrent 根名称。
+// 结果必须仍在临时目录内并通过 Lstat 确认存在。
 func torrentSourcePath(root string, item *torrent.Torrent) (string, error) {
 	files := item.Files()
 	if len(files) == 0 {

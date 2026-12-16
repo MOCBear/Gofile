@@ -48,6 +48,11 @@ func currentArtifact() (releaseArtifact, error) {
 	return artifact, nil
 }
 
+// Install 下载并安装固定版本的完整订阅核心。
+//
+// 仅支持白名单中的平台/版本；已安装时直接返回成功。下载前用 installMu 串行化，
+// 下载后校验压缩包 SHA256、解压并再次校验可执行文件 SHA256，最后 chmod 0700
+// 并原子重命名到运行目录。整体受调用方 context 与 5 分钟超时约束。
 func (m *Manager) Install(ctx context.Context, progress Progress) error {
 	if progress == nil {
 		progress = func(string, float64) {}
@@ -86,6 +91,9 @@ func (m *Manager) Install(ctx context.Context, progress Progress) error {
 	return m.installCompressed(compressedName, artifact, progress)
 }
 
+// download 获取核心压缩包。优先使用 Go HTTP 客户端（不走环境代理，强制 IPv4，
+// 限制响应大小 32 MiB、重定向次数与协议）；Go 下载失败时回退到系统 curl，
+// 同样限制尺寸与协议，且不经过 shell。下载结果只是临时压缩包，后续仍需摘要校验。
 func (m *Manager) download(ctx context.Context, artifact releaseArtifact) (string, error) {
 	assetName := artifact.name
 	if artifact.apiID != "" {
@@ -187,6 +195,9 @@ func downloadWithCurl(ctx context.Context, address, output string, httpsOnly boo
 	return nil
 }
 
+// installCompressed 校验压缩包摘要，解压到临时文件并限制可执行文件大小，
+// 再校验可执行文件 SHA256、赋予 0700 权限并原子替换到 binaryPath。
+// 中途失败会删除临时文件，不会留下未校验的可执行文件。
 func (m *Manager) installCompressed(compressedName string, artifact releaseArtifact, progress Progress) error {
 	compressedHash, err := fileSHA256(compressedName, maxCoreDownload)
 	if err != nil {
@@ -255,6 +266,8 @@ func fileSHA256(path string, maximum int64) ([]byte, error) {
 	return hash.Sum(nil), nil
 }
 
+// verifyExecutable 在每次启动核心前校验已安装文件是普通可执行文件且 SHA256
+// 与当前平台白名单一致，防止被替换或损坏的核心被启动。
 func (m *Manager) verifyExecutable() error {
 	artifact, err := currentArtifact()
 	if err != nil {

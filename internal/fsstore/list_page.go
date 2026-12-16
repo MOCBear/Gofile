@@ -10,6 +10,12 @@ import (
 	"gofile/internal/model"
 )
 
+// ListPage 以游标分页方式列出目录，供前端大目录按 ~500 项分批加载。
+//
+// cursor 是已返回条目的偏移量（十进制字符串），空表示从头开始；
+// limit 默认与上限均为 500。返回的下一页游标只在该目录内容未发生增删时稳定，
+// 有更多数据时 nextCursor 非空，否则返回空字符串。目录项同样会做根内安全检查，
+// 无法解析的条目跳过但游标位置仍计入已读取数量，避免分页错位或死循环。
 func (s *Store) ListPage(ctx context.Context, rel, cursor string, limit int) ([]model.Entry, string, error) {
 	clean, err := s.securePath(rel, true)
 	if err != nil {

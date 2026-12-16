@@ -1,3 +1,4 @@
+import { AppearanceManager } from './appearance.js';
 import { SettingsManager } from './settings.js';
 import { DatabaseWorkspace } from './database.js';
 
@@ -1591,7 +1592,7 @@ function completeOnboarding() {
 }
 
 function toggleTheme() {
-  settingsManager.cycleTheme();
+  appearanceManager.cycleTheme();
 }
 
 async function handleKeyboard(event) {
@@ -1610,7 +1611,8 @@ async function handleKeyboard(event) {
   if (event.key.toLowerCase() === 'v' && !command) setView(state.view === 'list' ? 'map' : 'list');
 }
 
-const settingsManager = new SettingsManager({ api, toast, confirmAction, onOpenOnboarding: showOnboarding, onMySQLChange: values => {
+const appearanceManager = new AppearanceManager({ api, apiBlob, toast, confirmAction });
+const settingsManager = new SettingsManager({ api, toast, confirmAction, appearance: appearanceManager, onOpenOnboarding: showOnboarding, onMySQLChange: values => {
   $('[data-protocol="mysql"]').classList.toggle('hidden', !values.mysqlEnabled);
   if (!values.mysqlEnabled && isMySQL()) switchLocal();
   refreshRemotes();
@@ -1618,6 +1620,7 @@ const settingsManager = new SettingsManager({ api, toast, confirmAction, onOpenO
 const database = new DatabaseWorkspace({ api, node, icon, toast, confirmAction, openModal, refreshRemotes, getSettings: () => settingsManager.values });
 
 async function init() {
+  await appearanceManager.init();
   await settingsManager.init();
   bindEvents();
   maybeShowOnboarding();

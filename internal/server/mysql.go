@@ -13,6 +13,7 @@ import (
 	"gofile/internal/settings"
 )
 
+// mysqlEnabled 检查设置中的 MySQL 功能总开关，禁用时写入 403 并返回 false。
 func (s *Server) mysqlEnabled(w http.ResponseWriter) bool {
 	if !s.preferences.Get().MySQLEnabled {
 		writeError(w, errors.New("MySQL 管理功能已在设置中禁用"), http.StatusForbidden)
@@ -21,10 +22,13 @@ func (s *Server) mysqlEnabled(w http.ResponseWriter) bool {
 	return true
 }
 
+// mysqlContext 为单次 MySQL 请求创建带超时的 context，超时来自设置。
 func (s *Server) mysqlContext(r *http.Request) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(r.Context(), time.Duration(s.preferences.Get().QueryTimeoutSeconds)*time.Second)
 }
 
+// writeMySQLError 统一 MySQL 错误响应；400 状态使用 mysqlstore.PublicError
+// 隐藏驱动/SQL 细节，其余状态沿用通用映射。
 func writeMySQLError(w http.ResponseWriter, err error) {
 	status := errorStatus(err)
 	if status == http.StatusBadRequest {
@@ -146,6 +150,8 @@ func (s *Server) handleMySQLMetadata(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"columns": columns})
 }
 
+// handleMySQLRows 处理行数据读取或行级 INSERT/UPDATE/DELETE。
+// 写操作需要设置中启用 MySQLWrites，并在 mysqlstore 内校验主键与影响行数。
 func (s *Server) handleMySQLRows(w http.ResponseWriter, r *http.Request) {
 	if !s.mysqlEnabled(w) {
 		return
@@ -204,6 +210,7 @@ func (s *Server) handleMySQLRows(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, page)
 }
 
+// handleMySQLQuery 执行只读 SQL 请求；校验与危险语句拦截在 mysqlstore.validateSQL。
 func (s *Server) handleMySQLQuery(w http.ResponseWriter, r *http.Request) {
 	if !s.mysqlEnabled(w) {
 		return
@@ -227,6 +234,8 @@ func (s *Server) handleMySQLQuery(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"results": results})
 }
 
+// handleMySQLExecute 执行写 SQL 请求，需要 MySQLWrites 开启；
+// 原子事务、破坏性确认与显式事务控制拦截由 mysqlstore 负责。
 func (s *Server) handleMySQLExecute(w http.ResponseWriter, r *http.Request) {
 	if !s.mysqlEnabled(w) {
 		return
@@ -347,6 +356,8 @@ func (s *Server) handleMySQLDistribution(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, map[string]any{"values": values})
 }
 
+// handleSettings 读取或更新服务端设置。启用完整订阅核心前要求核心已经安装；
+// 更新成功后立即把 MySQL 功能开关、连接数上限等应用到管理器。
 func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
@@ -371,6 +382,8 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// Close 释放服务持有的 MySQL 连接、下载网络连接/核心进程等资源，
+// 在 HTTP 服务优雅关闭流程中调用。
 func (s *Server) Close() {
 	if s.mysql != nil {
 		s.mysql.Close()

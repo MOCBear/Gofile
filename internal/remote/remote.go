@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/url"
 	"os"
 	"path"
 	"sort"
@@ -26,6 +27,9 @@ import (
 	"golang.org/x/crypto/ssh/knownhosts"
 )
 
+// Config 描述一个远程位置连接配置。Password、PrivateKey 等敏感字段在服务层
+// 成功建立连接后会迁移到钥匙串，profiles.json 只保存不含秘密的副本；
+// Address 不接受内嵌账号（尤其是 WebDAV）。
 type Config struct {
 	Protocol   string `json:"protocol"`
 	Name       string `json:"name"`
@@ -50,6 +54,8 @@ type backend interface {
 	Close() error
 }
 
+// Connection 表示一个已连接的远程位置。backend 的具体实现取决于协议，
+// 其并发安全由底层客户端决定；Security 保存面向用户的安全状态说明。
 type Connection struct {
 	ID                string
 	Name              string
@@ -57,9 +63,12 @@ type Connection struct {
 	Root              string
 	Security          string
 	CredentialStorage string
+	mu                sync.Mutex
 	backend           backend
 }
 
+// Manager 管理远程连接：限制总数（默认上限由启动参数给出）、提供连接 ID、
+// 记录连接状态与凭据存储位置。mu 保护连接表与连接对象中可变的 CredentialStorage。
 type Manager struct {
 	mu             sync.RWMutex
 	connections    map[string]*Connection
@@ -77,10 +86,17 @@ func NewManagerWithLimit(limit int) *Manager {
 	return &Manager{connections: make(map[string]*Connection), maxConnections: limit}
 }
 
+// Connect 生成随机连接 ID 后建立远程连接。
 func (m *Manager) Connect(ctx context.Context, config Config) (model.RemoteInfo, error) {
 	return m.ConnectWithID(ctx, config, "")
 }
 
+// ConnectWithID 建立并测试远程连接，identifier 为空时生成随机 ID。
+//
+// 流程：规范协议名、检查连接数上限、补全默认远程根目录与默认端口，
+// 选择协议后端并执行一次根目录 List 验证可用性；成功后在管理器锁内做
+// 第二次容量检查并登记连接，失败时关闭已创建的后端。密码/私钥不进入返回的
+// model.RemoteInfo，只通过 CredentialStorage 标记实际存储位置。
 func (m *Manager) ConnectWithID(ctx context.Context, config Config, identifier string) (model.RemoteInfo, error) {
 	config.Protocol = strings.ToLower(strings.TrimSpace(config.Protocol))
 	if config.Address == "" {
@@ -141,6 +157,11 @@ func (m *Manager) ConnectWithID(ctx context.Context, config Config, identifier s
 		b.Close()
 		return model.RemoteInfo{}, ErrTooManyConnections
 	}
+	if _, exists := m.connections[c.ID]; exists {
+		m.mu.Unlock()
+		b.Close()
+		return model.RemoteInfo{}, errors.New("远程位置标识已存在")
+	}
 	m.connections[c.ID] = c
 	m.mu.Unlock()
 	return info(c), nil
@@ -187,6 +208,16 @@ func (m *Manager) Get(id string) (*Connection, error) {
 	return c, nil
 }
 
+// SetCredentialStorage 在管理器锁保护下更新连接信息的凭据存储位置，
+// 避免与 List 并发读取 CredentialStorage 产生数据竞争。
+func (m *Manager) SetCredentialStorage(id, storage string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if c, ok := m.connections[id]; ok {
+		c.CredentialStorage = storage
+	}
+}
+
 func info(c *Connection) model.RemoteInfo {
 	return model.RemoteInfo{ID: c.ID, Name: c.Name, Protocol: c.Protocol, Root: c.Root, Security: c.Security, Capabilities: []string{"list", "read", "write", "mkdir", "rename", "delete"}, Connected: true, CredentialStorage: c.CredentialStorage}
 }
@@ -217,6 +248,8 @@ func protocolSecurity(config Config) string {
 	}
 }
 
+// resolve 把外部传入的相对路径规范化为远端根内路径：
+// 拒绝 NUL、绝对路径与 ".." 段，统一反斜杠并折叠 "." 与重复分隔符。
 func (c *Connection) resolve(rel string) (string, error) {
 	if strings.ContainsRune(rel, '\x00') || strings.HasPrefix(rel, "/") {
 		return "", errors.New("远程路径无效")
@@ -244,6 +277,10 @@ func (c *Connection) List(rel string) ([]model.Entry, error) {
 	if err != nil {
 		return nil, err
 	}
+	// 同一连接上的底层协议客户端（尤其 FTP）不保证并发安全，
+	// 因此所有操作都在连接级互斥锁下串行执行。
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	entries, err := c.backend.List(name)
 	if err != nil {
 		return nil, err
@@ -259,7 +296,15 @@ func (c *Connection) Open(rel string) (io.ReadCloser, error) {
 	if err != nil {
 		return nil, err
 	}
-	return c.backend.Open(name)
+	c.mu.Lock()
+	reader, err := c.backend.Open(name)
+	if err != nil {
+		c.mu.Unlock()
+		return nil, err
+	}
+	// 读取流期间保持连接锁，直到调用方 Close；这样不会出现同一 FTP/SMB 会话
+	// 同时读写的竞态。调用方必须关闭返回的 reader。
+	return &lockedReadCloser{ReadCloser: reader, unlock: c.mu.Unlock}, nil
 }
 
 func (c *Connection) Write(rel string, r io.Reader) error {
@@ -274,6 +319,8 @@ func (c *Connection) Write(rel string, r io.Reader) error {
 	if _, err := rand.Read(id); err != nil {
 		return err
 	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	temporary := path.Join(path.Dir(name), ".gofile-upload-"+hex.EncodeToString(id))
 	if err := c.backend.Write(temporary, r); err != nil {
 		_ = c.backend.Delete(temporary, false)
@@ -291,6 +338,8 @@ func (c *Connection) Mkdir(rel string) error {
 	if err != nil {
 		return err
 	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	return c.backend.Mkdir(name)
 }
 
@@ -306,6 +355,8 @@ func (c *Connection) Delete(rel string, directory bool) error {
 	if path.Clean(name) == path.Clean(c.Root) {
 		return errors.New("不能删除远程管理根目录")
 	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	return c.backend.Delete(name, directory)
 }
 
@@ -321,10 +372,31 @@ func (c *Connection) Rename(from, to string) error {
 	if path.Clean(oldName) == path.Clean(c.Root) || path.Clean(newName) == path.Clean(c.Root) {
 		return errors.New("不能重命名远程管理根目录")
 	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	return c.backend.Rename(oldName, newName)
 }
 
-func (c *Connection) Close() error { return c.backend.Close() }
+// Close 在连接锁保护下关闭协议客户端，避免与进行中的操作并发冲突。
+func (c *Connection) Close() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.backend.Close()
+}
+
+// lockedReadCloser 把连接锁的生命周期绑定到读取流上：
+// Close 关闭底层 reader 后释放连接锁，重复 Close 只释放一次。
+type lockedReadCloser struct {
+	io.ReadCloser
+	once   sync.Once
+	unlock func()
+}
+
+func (r *lockedReadCloser) Close() error {
+	err := r.ReadCloser.Close()
+	r.once.Do(r.unlock)
+	return err
+}
 
 func defaultRoot(protocol string) string {
 	if protocol == "smb" {
@@ -354,6 +426,15 @@ type webdavBackend struct{ client *gowebdav.Client }
 func newWebDAV(config Config) (backend, error) {
 	if !strings.HasPrefix(config.Address, "https://") && !strings.HasPrefix(config.Address, "http://") {
 		config.Address = "https://" + config.Address
+	}
+	// 地址中的内嵌账号会被原样写入 profiles.json（密码只在独立密钥中清除），
+	// 因此明确拒绝 user:pass@host 形式，要求账号通过独立字段填写。
+	parsed, err := url.Parse(config.Address)
+	if err != nil || parsed.Host == "" {
+		return nil, errors.New("WebDAV 地址无效")
+	}
+	if parsed.User != nil {
+		return nil, errors.New("WebDAV 地址不能包含内嵌账号，请使用用户名和密码字段")
 	}
 	client := gowebdav.NewClient(config.Address, config.Username, config.Password)
 	client.SetTimeout(30 * time.Second)

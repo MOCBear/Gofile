@@ -34,19 +34,26 @@ type Limits struct {
 	MaxCompressionRatio int64
 }
 
+// DefaultLimits 返回归档操作的默认安全上限：
+// 最多 5000 个条目、列表输出 8 MiB、展开 32 GiB、声明压缩比 1000 倍。
 func DefaultLimits() Limits {
 	return Limits{MaxEntries: 5000, MaxListBytes: 8 << 20, MaxExtractBytes: 32 << 30, MaxCompressionRatio: 1000}
 }
 
+// SevenZip 持有一个已解析绝对路径的 7zz 可执行文件和生效的限制。
+// 两个字段在初始化后只读，可在多个并发请求间共享。
 type SevenZip struct {
 	Binary string
 	Limits Limits
 }
 
+// New 使用默认限制查找 7zz 并返回 SevenZip。
 func New(binary string) (*SevenZip, error) {
 	return NewWithLimits(binary, DefaultLimits())
 }
 
+// NewWithLimits 查找 7zz 并应用自定义限制。binary 为空时使用 "7zz"；
+// 未提供或非正的限制值回退到 DefaultLimits，避免零值关闭保护。
 func NewWithLimits(binary string, limits Limits) (*SevenZip, error) {
 	if binary == "" {
 		binary = "7zz"
@@ -71,6 +78,11 @@ func NewWithLimits(binary string, limits Limits) (*SevenZip, error) {
 	return &SevenZip{Binary: resolved, Limits: limits}, nil
 }
 
+// List 调用 7zz 列出归档内容并解析为 Entry 列表。
+//
+// 列表输出最多读取 MaxListBytes+1 字节。解析达到上限时先取消子进程并回收，
+// 再返回“超过大小限制”，避免 7zz 阻塞在写满的管道上。解析失败、子进程失败
+// 或调用方 context 取消都会返回对应错误；stderr 只保留尾部用于诊断。
 func (z *SevenZip) List(ctx context.Context, archive string) ([]Entry, error) {
 	listCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -88,14 +100,17 @@ func (z *SevenZip) List(ctx context.Context, archive string) ([]Entry, error) {
 	entries, parseErr := parseListReader(limited, z.Limits.MaxEntries)
 	if parseErr != nil {
 		cancel()
-	}
-	waitErr := cmd.Wait()
-	if parseErr != nil {
+		_ = cmd.Wait()
 		return nil, parseErr
 	}
+	// 输出达到上限时解析器会停止读取，但 7zz 仍在向管道写入剩余数据。
+	// 必须先取消子进程并回收，再检查错误，否则 cmd.Wait 会因管道写满而永久阻塞。
 	if limited.N <= 0 {
+		cancel()
+		_ = cmd.Wait()
 		return nil, errors.New("归档列表输出超过大小限制")
 	}
+	waitErr := cmd.Wait()
 	if waitErr != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -109,6 +124,9 @@ func parseList(output []byte) ([]Entry, error) {
 	return parseListReader(bytes.NewReader(output), DefaultLimits().MaxEntries)
 }
 
+// parseListReader 解析 7zz 的 -slt 输出。输出以空行分隔条目，
+// 每行采用 "Key = Value" 格式；Path 为空或仅含空白的条目会被忽略。
+// 条目数超过 maxEntries 时返回错误，单行长度上限 256 KiB。
 func parseListReader(reader io.Reader, maxEntries int) ([]Entry, error) {
 	scanner := bufio.NewScanner(reader)
 	scanner.Buffer(make([]byte, 32*1024), 256*1024)
@@ -182,6 +200,8 @@ func parseListReader(reader io.Reader, maxEntries int) ([]Entry, error) {
 	return entries, nil
 }
 
+// ValidateEntryPath 校验归档内条目路径：拒绝空串、NUL、绝对路径、盘符路径
+// 以及任意 ".." 路径段；反斜杠按分隔符处理。它用于防范归档路径穿越。
 func ValidateEntryPath(name string) error {
 	if name == "" || strings.ContainsRune(name, '\x00') || strings.HasPrefix(name, "/") || strings.HasPrefix(name, "\\") || (len(name) >= 2 && name[1] == ':') {
 		return fmt.Errorf("归档包含不安全路径: %q", name)
@@ -195,6 +215,9 @@ func ValidateEntryPath(name string) error {
 	return nil
 }
 
+// Create 在 workDir 内调用 7zz 创建 zip/7z/tar 归档，输出路径为 output，
+// 输入项相对 workDir（通常来自 fsstore 快照）。明确拒绝 RAR 创建与其他格式。
+// 7z 使用 64k 字典与 -mmt=1 以限制单任务 CPU/内存占用；进度通过 -bsp1 解析。
 func (z *SevenZip) Create(ctx context.Context, workDir, output string, inputs []string, format string, progress func(float64)) error {
 	if format != "zip" && format != "7z" && format != "tar" {
 		return errors.New("7-Zip 仅配置为创建 ZIP、7z 或 TAR")
@@ -216,10 +239,17 @@ func (z *SevenZip) Create(ctx context.Context, workDir, output string, inputs []
 	return z.run(ctx, workDir, progress, args...)
 }
 
+// Extract 解压归档全部内容，等价于 ExtractEntries 传入空条目列表。
 func (z *SevenZip) Extract(ctx context.Context, archive, destination string, progress func(float64)) error {
 	return z.ExtractEntries(ctx, archive, destination, nil, progress)
 }
 
+// ExtractEntries 解压归档全部或指定条目到 destination（必须尚不存在）。
+//
+// 流程：先列出归档、校验请求条目并检查声明大小/压缩比上限；随后解压到目标旁的
+// 临时目录，同时由后台监视器每 200ms 检查实际展开的文件数、总大小、符号链接与
+// 特殊文件，超限时取消 7zz。最终成功后才把临时目录重命名为目标，
+// 因此失败/取消不会留下半解压结果，也不会覆盖已有目标。
 func (z *SevenZip) ExtractEntries(ctx context.Context, archive, destination string, entries []string, progress func(float64)) error {
 	listed, err := z.List(ctx, archive)
 	if err != nil {
@@ -288,6 +318,9 @@ func (z *SevenZip) ExtractEntries(ctx context.Context, archive, destination stri
 	return os.Rename(temp, destination)
 }
 
+// selectEntries 解析用户请求的条目列表并映射到归档实际条目。
+// requested 为空表示全选；支持选择目录及其所有子项（前缀匹配）；
+// 任一条目路径非法或未匹配到归档条目时返回错误/ErrNotExist。
 func selectEntries(listed []Entry, requested []string) ([]Entry, error) {
 	if len(requested) == 0 {
 		return listed, nil
@@ -318,6 +351,8 @@ func selectEntries(listed []Entry, requested []string) ([]Entry, error) {
 	return selected, nil
 }
 
+// checkDeclaredLimits 在真正解压前根据归档列表声明的条目数、总大小与压缩比
+// 做预检，并检查 int64 溢出；它不能替代解压后的实际大小检查（inspectDirectory）。
 func (z *SevenZip) checkDeclaredLimits(archive string, entries []Entry) error {
 	if len(entries) > z.Limits.MaxEntries {
 		return errors.New("归档条目数量超过限制")
@@ -345,6 +380,8 @@ func (z *SevenZip) checkDeclaredLimits(archive string, entries []Entry) error {
 	return nil
 }
 
+// inspectDirectory 递归统计解压临时目录的实际条目数与普通文件总大小，
+// 同时拒绝符号链接与特殊文件。任何超限都会中止解压并清理临时目录。
 func inspectDirectory(root string, limits Limits) (int, int64, error) {
 	count := 0
 	var total int64
@@ -383,6 +420,10 @@ func inspectDirectory(root string, limits Limits) (int, int64, error) {
 	return count, total, err
 }
 
+// OpenEntry 把归档内指定文件条目解压到私有临时目录并打开用于预览。
+// 先校验条目路径与列表中的声明大小，再检查解压后文件类型为普通文件且
+// 不超过 maxSize。返回的文件、大小与清理函数必须由调用方关闭/调用；
+// 清理函数同时关闭文件并删除临时目录，可重复调用安全。
 func (z *SevenZip) OpenEntry(ctx context.Context, archive, entry string, maxSize int64) (*os.File, int64, func(), error) {
 	if err := ValidateEntryPath(entry); err != nil {
 		return nil, 0, nil, err
@@ -467,8 +508,14 @@ func (b *boundedBuffer) String() string { return b.buffer.String() }
 
 var progressPattern = regexp.MustCompile(`(?:^|\s)(\d{1,3})%`)
 
+// run 在 workDir 中运行 7zz，并异步读取 -bsp1 进度输出。
+// 子进程绑定由 ctx 派生的可取消 context；当进度扫描器出错（例如单行超过
+// 256 KiB）时会主动取消子进程，避免其阻塞在无人读取的 stdout 管道上。
+// 成功返回前会回调 100%；失败时优先返回 context 错误，否则返回截断后的 stderr。
 func (z *SevenZip) run(ctx context.Context, workDir string, progress func(float64), args ...string) error {
-	cmd := exec.CommandContext(ctx, z.Binary, args...)
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	cmd := exec.CommandContext(runCtx, z.Binary, args...)
 	cmd.Dir = workDir
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -496,6 +543,11 @@ func (z *SevenZip) run(ctx context.Context, workDir string, progress func(float6
 		scanErr = scanner.Err()
 	}()
 	<-done
+	// 扫描器出错（例如单行过长）时会提前离开循环，剩余 stdout 无人读取。
+	// 这里主动取消子进程，避免其阻塞在管道写入上导致 Wait 卡死。
+	if scanErr != nil {
+		cancel()
+	}
 	err = cmd.Wait()
 	if scanErr != nil {
 		return scanErr

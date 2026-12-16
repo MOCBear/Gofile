@@ -10,6 +10,8 @@ import (
 	"gofile/internal/remote"
 )
 
+// handleRemotes 列出已连接与已保存的远程位置，或连接新的远程位置。
+// 连接成功后会把密码/私钥交给 saveRemoteProfile 迁移到钥匙串。
 func (s *Server) handleRemotes(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
@@ -31,6 +33,7 @@ func (s *Server) handleRemotes(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// handleRemoteDelete 断开并移除一个已连接的远程位置。
 func (s *Server) handleRemoteDelete(w http.ResponseWriter, r *http.Request) {
 	if err := s.remotes.Disconnect(r.PathValue("id")); err != nil {
 		writeError(w, err, errorStatus(err))
@@ -39,6 +42,7 @@ func (s *Server) handleRemoteDelete(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// handleRemoteList 列出指定远程连接的目录内容。
 func (s *Server) handleRemoteList(w http.ResponseWriter, r *http.Request) {
 	connection, err := s.remotes.Get(r.URL.Query().Get("id"))
 	if err != nil {
@@ -53,6 +57,8 @@ func (s *Server) handleRemoteList(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"entries": entries, "path": r.URL.Query().Get("path")})
 }
 
+// handleRemoteFile 处理远程文件的 GET 读取（流式响应）/PUT 上传/DELETE。
+// 读取路径统一由 remote.Connection 解析到配置的远程根目录内。
 func (s *Server) handleRemoteFile(w http.ResponseWriter, r *http.Request) {
 	connection, err := s.remotes.Get(r.URL.Query().Get("id"))
 	if err != nil {
@@ -96,6 +102,7 @@ func (s *Server) handleRemoteFile(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// handleRemoteOperation 处理远程目录的重命名、删除、创建目录等操作。
 func (s *Server) handleRemoteOperation(w http.ResponseWriter, r *http.Request) {
 	var req operationRequest
 	if !decodeJSON(w, r, &req) {

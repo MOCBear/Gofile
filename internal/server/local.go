@@ -18,6 +18,7 @@ import (
 	"gofile/internal/fsstore"
 )
 
+// handleList 返回分页目录列表；游标与页大小由前端传入。
 func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 	entries, nextCursor, err := s.store.ListPage(r.Context(), r.URL.Query().Get("path"), r.URL.Query().Get("cursor"), limit)
@@ -28,6 +29,7 @@ func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"path": r.URL.Query().Get("path"), "entries": entries, "nextCursor": nextCursor, "hasMore": nextCursor != ""})
 }
 
+// handleSearch 在指定目录内做有界模糊搜索（默认最多 200 条）。
 func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 	entries, err := s.store.Search(r.Context(), r.URL.Query().Get("path"), r.URL.Query().Get("q"), limit)
@@ -38,6 +40,9 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"entries": entries, "query": r.URL.Query().Get("q")})
 }
 
+// handleGlobalSearch 以 NDJSON 流式返回全局搜索批次，查询限制 256 个 rune、
+// 总时长限制 15 秒。响应一旦开始写出错误就在流内以 {"error":...} 表示；
+// 客户端断开连接会取消遍历。
 func (s *Server) handleGlobalSearch(w http.ResponseWriter, r *http.Request) {
 	query := strings.TrimSpace(r.URL.Query().Get("q"))
 	if query == "" || !utf8.ValidString(query) || utf8.RuneCountInString(query) > 256 {
@@ -68,6 +73,8 @@ func (s *Server) handleGlobalSearch(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// handleFile 处理本地文件 GET（下载/预览）、PUT（上传或覆盖）与 DELETE。
+// PUT 的请求体受 maxUploadBytes 限制；overwrite=true 时使用临时文件原子替换。
 func (s *Server) handleFile(w http.ResponseWriter, r *http.Request) {
 	rel := r.URL.Query().Get("path")
 	switch r.Method {
@@ -92,6 +99,12 @@ func (s *Server) handleFile(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// serveLocalFile 把本地文件作为流式响应返回。
+//
+// 安全处理：文本/代码/HTML/SVG 等类型强制以 text/plain 返回，避免在浏览器中
+// 以 HTML/脚本执行；Content-Disposition 对文件名做转义并同时提供 RFC 5987
+// 的 UTF-8 编码名；download=1 时强制附件下载。内容部分交给 http.ServeContent
+// 处理 Range、If-Modified-Since 等语义。
 func (s *Server) serveLocalFile(w http.ResponseWriter, r *http.Request, rel string) {
 	file, entry, err := s.store.Open(rel)
 	if err != nil {
@@ -118,6 +131,8 @@ func (s *Server) serveLocalFile(w http.ResponseWriter, r *http.Request, rel stri
 	http.ServeContent(w, r, entry.Name, entry.ModTime, file)
 }
 
+// contentDisposition 生成 Content-Disposition 头。ASCII 回退名替换引号/反斜杠/
+// 换行，UTF-8 原名通过 filename* 传输，防止响应头注入。
 func contentDisposition(disposition, name string) string {
 	fallback := strings.NewReplacer("\\", "_", "\"", "_", "\r", "_", "\n", "_").Replace(name)
 	return fmt.Sprintf(`%s; filename="%s"; filename*=UTF-8''%s`, disposition, fallback, url.PathEscape(name))
@@ -133,6 +148,9 @@ type operationRequest struct {
 	Conflict    string   `json:"conflict"`
 }
 
+// handleOperation 处理本地文件操作。mkdir/create/rename/delete 同步执行；
+// copy/move 可能耗时或涉及大目录，入队为后台任务并立即返回 202 与 taskID，
+// 任务内部通过 progress 回调更新处理进度，错误在返回前映射为公开文案。
 func (s *Server) handleOperation(w http.ResponseWriter, r *http.Request) {
 	var req operationRequest
 	if !decodeJSON(w, r, &req) {

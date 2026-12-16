@@ -10,6 +10,11 @@ import (
 	"gofile/internal/downloader"
 )
 
+// handleDownloadCreate 校验下载请求、保存手动代理凭据并把下载任务入队。
+//
+// 手动代理 URL 会先存入 secrets，请求中只保留 SecretRef；目标目录必须存在且是
+// 目录。任务真正执行时再建立网络连接，结束或失败时 defer 删除临时凭据。
+// 入队失败会立即清理刚保存的凭据，避免残留钥匙串条目。
 func (s *Server) handleDownloadCreate(w http.ResponseWriter, r *http.Request) {
 	var req downloader.Request
 	if !decodeJSON(w, r, &req) {

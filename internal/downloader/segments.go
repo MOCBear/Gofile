@@ -20,6 +20,8 @@ var (
 	errContentChange = errors.New("服务器内容或范围已变化")
 )
 
+// downloadHTTP 根据续传缓存中的模式选择下载路径：
+// 非分段缓存走单连接下载，分段缓存走多连接分片续传。
 func downloadHTTP(ctx context.Context, store *fsstore.Store, req Request, maxBytes int64, cacheDir string, progress Progress) error {
 	cache, err := newResumeCache(cacheDir, req)
 	if err != nil {
@@ -36,6 +38,8 @@ func downloadHTTP(ctx context.Context, store *fsstore.Store, req Request, maxByt
 	return downloadSegments(ctx, store, req, client, cache, maxBytes, progress)
 }
 
+// newSegmentHTTPClient 构建分片下载使用的 HTTP 客户端，复用与单连接下载
+// 相同的代理配置、超时、响应头上限与重定向安全校验，并允许最多 8 个空闲连接/主机。
 func newSegmentHTTPClient(req Request) (*http.Client, error) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	if err := req.Connection.ConfigureHTTP(transport); err != nil {
@@ -58,6 +62,10 @@ func newSegmentHTTPClient(req Request) (*http.Client, error) {
 	}}, nil
 }
 
+// shouldSegment 判断是否适合启用多连接分片：
+// 内容须已知且大于 1 字节；必须有强 ETag 或 Last-Modified 作为一致性校验；
+// 自动模式要求服务器声明 Accept-Ranges；最终连接数必须大于 1。
+// 弱 ETag 只有在同时提供 Last-Modified 时才可用。
 func shouldSegment(req Request, response *http.Response, total int64) bool {
 	if total <= 1 || response.Header.Get("ETag") == "" && response.Header.Get("Last-Modified") == "" || strings.HasPrefix(response.Header.Get("ETag"), "W/") && response.Header.Get("Last-Modified") == "" {
 		return false
@@ -68,6 +76,9 @@ func shouldSegment(req Request, response *http.Response, total int64) bool {
 	return segmentCount(req, total) > 1
 }
 
+// segmentCount 决定实际连接数：显式指定则使用 1–8 的值；
+// 自动模式按文件大小选择 1/2/4/8（2 MiB、16 MiB、64 MiB 为分界）。
+// 连接数不会超过文件字节数，最小为 1。
 func segmentCount(req Request, total int64) int {
 	count := 0
 	if req.Segments != nil {
@@ -93,6 +104,8 @@ func segmentCount(req Request, total int64) int {
 	return count
 }
 
+// planSegments 把总长度切成按 1 MiB 对齐的区间，目标区间数最多为连接数的 4 倍
+// （上限 512 个），用于动态领取与断点记录；每个区间初始 Next=Start。
 func planSegments(total int64, connections int) []segmentMetadata {
 	target := connections * 4
 	if target > 512 {
@@ -114,6 +127,9 @@ func planSegments(total int64, connections int) []segmentMetadata {
 	return segments
 }
 
+// segmentDownloadState 聚合并保护多个 worker 共享的下载状态：
+// 进度累计、定期保存元数据、首个错误与取消函数。advance 在锁内更新分段
+// 确认位置，超过 1 秒才落盘，避免频繁写 JSON；fail 用 sync.Once 记录首个错误并取消其他 worker。
 type segmentDownloadState struct {
 	mu         sync.Mutex
 	cache      *resumeCache
@@ -128,6 +144,8 @@ type segmentDownloadState struct {
 	errOnce    sync.Once
 }
 
+// advance 记录某个分段已确认写入 amount 字节，更新总进度，
+// 按 250ms/1s 节流进度回调与缓存元数据落盘；保存失败会触发全局取消。
 func (s *segmentDownloadState) advance(index int, amount int) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -149,6 +167,7 @@ func (s *segmentDownloadState) advance(index int, amount int) error {
 	return nil
 }
 
+// fail 记录首个错误并取消其余 worker；后续错误不会覆盖第一个。
 func (s *segmentDownloadState) fail(err error) {
 	s.errOnce.Do(func() {
 		s.err = err
@@ -162,6 +181,14 @@ func (s *segmentDownloadState) firstError() error {
 	return s.err
 }
 
+// downloadSegments 执行多连接分片下载与续传恢复。
+//
+// 先校验分段元数据连续覆盖总长度、总大小不超限；还没有分段时按总长度规划。
+// 缓存文件按总长度 Truncate（稀疏文件）后用 WriteAt 写入各分段，
+// worker 从 jobs 通道领取分段；每个分段由 downloadSegmentPart 校验
+// Content-Range、内容校验器与响应长度后写入。全部完成后校验已下载总量与
+// 每个分段是否到达 End+1；服务器不接受 Range 时重置缓存并回退单连接，
+// 内容变化时重置缓存并要求重试，最后提交缓存。
 func downloadSegments(ctx context.Context, store *fsstore.Store, req Request, client *http.Client, cache *resumeCache, maxBytes int64, progress Progress) error {
 	if err := validateSegmentsReady(cache.Meta); err != nil {
 		return err
