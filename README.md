@@ -2,18 +2,20 @@
 
 GoFile 是一个基于浏览器的本地文件与 MySQL 管理工作台。后端使用 Go `net/http` 提供 REST 服务，前端使用原生 HTML、CSS 和 JavaScript，静态资源通过 `go:embed` 内嵌到可执行文件中，无需单独部署前端。
 
+桌面客户端由独立的 [Rust-Gofile](https://github.com/MOCBear/Rust-Gofile) 仓库提供（Rust + Tauri 外壳，内置 Go 核心与 7-Zip）。
+
 ## 下载与运行
 
 已构建的程序包见 [GitHub Releases](https://github.com/MOCBear/Gofile/releases/latest)。每个程序包都包含 GoFile 可执行文件、对应平台的官方 7-Zip 26.06 控制台程序、启动脚本和许可证文件；使用预编译包不需要安装 Go，也不需要另外配置 `7zz`。
 
 | 平台 | 架构 | 压缩包 | 启动方式 |
 | --- | --- | --- | --- |
-| Linux | amd64、arm64 | `.tar.gz` | 解压后运行 `./gofile -open` |
-| macOS | amd64、arm64 | `.tar.gz` | 解压后运行 `./gofile -open`，或双击 `GoFile.command` |
+| Linux | amd64、arm64 | `.tar.gz` | 解压后运行 `./gofile` |
+| macOS | amd64、arm64 | `.tar.gz` | 解压后运行 `./gofile`，或双击 `GoFile.command` |
 | Windows | amd64、arm64 | `.zip` | 解压后双击 `GoFile.cmd`，或在命令行运行它 |
 
 - Linux 和 macOS 包中的 `gofile` 是启动脚本，会把随包提供的 `7zz` 传给实际可执行文件 `gofile-bin`，并转发额外参数；Windows 包通过 `GoFile.cmd` 使用内置的 `7z.exe` 和 `7z.dll`。不要单独移动脚本和二进制。
-- 默认访问地址为 `http://127.0.0.1:8080`，默认管理根目录为 `/`。建议限定管理范围，例如 `./gofile -root ~/Files -open`；Windows 可运行 `GoFile.cmd -root D:\Files`。
+- 默认访问地址为 `http://127.0.0.1:8080`，启动后自动在浏览器中打开；端口被占用时会自动改用相邻端口并打开新地址。默认管理根目录为 `/`。建议限定管理范围，例如 `./gofile -root ~/Files`；Windows 可运行 `GoFile.cmd -root D:\Files`。不希望自动打开浏览器时加 `-open=false`。
 - 发布包未进行平台代码签名。macOS 可能被 Gatekeeper 阻止，可右键选择“打开”，或对解压目录执行 `xattr -dr com.apple.quarantine <目录>`；Windows 可能显示 SmartScreen 提示，请在核对来源后选择允许运行。
 - 每个发布页附带 `SHA256SUMS`，下载后请先校验文件完整性。Windows 上请通过 `GoFile.cmd` 启动，或自行向 `gofile.exe` 传入 `-sevenzip <7z.exe 路径>`。
 - 从源码构建和运行仍需要本机安装 Go 与 7-Zip 控制台，见下文“环境要求”和“构建与运行”。
@@ -106,14 +108,16 @@ GoFile 自身代码采用 Business Source License 1.1：非商业使用免费，
 
 ```bash
 go build -o gofile ./cmd/gofile
-./gofile -open
+./gofile
 ```
 
-默认访问 `http://127.0.0.1:8080`。默认管理根目录为系统根目录 `/`，启动后优先进入当前用户的主目录，可通过面包屑返回系统根目录。建议用 `-root` 将管理范围限制到实际需要操作的目录：
+默认访问 `http://127.0.0.1:8080`，启动后会在默认浏览器中打开该地址。默认管理根目录为系统根目录 `/`，启动后优先进入当前用户的主目录，可通过面包屑返回系统根目录。建议用 `-root` 将管理范围限制到实际需要操作的目录：
 
 ```bash
-./gofile -root /path/to/files -open
+./gofile -root /path/to/files
 ```
+
+回环监听的端口被占用时，GoFile 会自动改用相邻端口（`8081`、`8082`……），在日志中提示实际地址，并打开新地址；`-auto-port=false` 可关闭该行为，改为直接报错退出。非回环监听（例如 `-addr 0.0.0.0:8080`）不会自动换端口，也不会自动打开浏览器，可用 `-open` 显式开启。不希望自动打开浏览器时加 `-open=false`。端口变化会改变页面来源，浏览器中保存的主题、视图等本地偏好不会沿用。
 
 GoFile 不会突破操作系统权限。macOS 的完全磁盘访问授权、文件所有权、系统完整性保护和只读系统卷仍然生效。
 
@@ -123,7 +127,8 @@ GoFile 不会突破操作系统权限。macOS 的完全磁盘访问授权、文�
 | --- | --- | --- |
 | `-addr` | HTTP 监听地址 | `127.0.0.1:8080` |
 | `-root` | 本地文件管理根目录 | `/` |
-| `-open` | 启动后打开浏览器 | `false` |
+| `-open` | 启动后打开浏览器；未显式设置时回环监听默认开启 | 回环 `true`，非回环 `false` |
+| `-auto-port` | 回环监听端口被占用时自动改用相邻端口 | `true` |
 | `-sevenzip` | `7zz` 可执行文件路径 | `7zz` |
 | `-token` | API 访问令牌 | 空 |
 | `-token-file` | 仅当前用户可读的令牌文件，建议权限 `600` | 空 |

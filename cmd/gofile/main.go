@@ -6,7 +6,9 @@
 //   - 非回环地址监听必须提供令牌（-token、GOFILE_TOKEN 或权限受限的 -token-file）；
 //   - 初始化本地存储、7-Zip 封装、远程管理器、任务队列与 HTTP 服务；
 //   - 监听 TCP 并优雅关闭：收到 SIGINT/SIGTERM 后先关闭远程连接与任务队列，
-//     再在 10 秒内关闭 HTTP 服务；-open 时尝试打开系统浏览器。
+//     再在 10 秒内关闭 HTTP 服务；
+//   - 回环监听的端口被占用时自动改用相邻端口（-auto-port=false 可关闭），
+//     默认在系统浏览器中打开实际访问地址，-open=false 可关闭。
 package main
 
 import (
@@ -22,6 +24,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -34,10 +37,15 @@ import (
 	"gofile/web"
 )
 
+// portFallbackAttempts 是端口冲突时依次尝试的相邻端口数量；
+// 全部占用后再请求系统分配临时端口。
+const portFallbackAttempts = 10
+
 func main() {
 	addr := flag.String("addr", "127.0.0.1:8080", "HTTP 监听地址")
 	root := flag.String("root", "/", "本地文件管理根目录")
-	openBrowser := flag.Bool("open", false, "启动后打开浏览器")
+	openBrowser := flag.Bool("open", false, "启动后打开浏览器（回环监听默认开启，-open=false 关闭）")
+	autoPort := flag.Bool("auto-port", true, "回环监听端口被占用时自动改用其他端口")
 	sevenZip := flag.String("sevenzip", "7zz", "ip7z/7zip 的 7zz 可执行文件路径")
 	tokenFlag := flag.String("token", "", "API 访问令牌（建议使用 GOFILE_TOKEN 或 -token-file）")
 	tokenFile := flag.String("token-file", "", "仅当前用户可读的 API 令牌文件")
@@ -54,12 +62,19 @@ func main() {
 	archiveRatio := flag.Int64("archive-ratio", 1000, "归档最大声明压缩比")
 	flag.Parse()
 
+	openExplicit := false
+	flag.Visit(func(visited *flag.Flag) {
+		if visited.Name == "open" {
+			openExplicit = true
+		}
+	})
 	host, _, err := net.SplitHostPort(*addr)
 	if err != nil {
 		fatal(err)
 	}
 	ip := net.ParseIP(strings.Trim(host, "[]"))
 	loopback := host == "localhost" || (ip != nil && ip.IsLoopback())
+	openInBrowser := resolveOpen(*openBrowser, openExplicit, loopback)
 	token, err := resolveToken(*tokenFlag, *tokenFile)
 	if err != nil {
 		fatal(err)
@@ -95,13 +110,16 @@ func main() {
 	}
 	appearanceDir := filepath.Join(filepath.Dir(settingsPath), "appearance")
 	handler := server.NewWithOptions(store, zipper, remoteManager, taskManager, web.FS(), server.Options{Token: token, AllowedHosts: allowedHosts(host), MaxUploadBytes: *maxUpload, MaxDownloadBytes: *maxDownload, DownloadCacheDir: downloadCacheDir, SettingsPath: settingsPath, AppearanceDir: appearanceDir})
-	listener, err := net.Listen("tcp", *addr)
+	listener, switched, err := listenWithFallback(*addr, *autoPort && loopback)
 	if err != nil {
 		fatal(err)
 	}
 	httpServer := &http.Server{Handler: handler, ReadHeaderTimeout: 15 * time.Second, ReadTimeout: 30 * time.Minute, IdleTimeout: 90 * time.Second, MaxHeaderBytes: 32 << 10}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	watchDesktopParent(ctx, cancel)
 	go func() {
 		<-ctx.Done()
 		remoteManager.Close()
@@ -112,13 +130,76 @@ func main() {
 		_ = httpServer.Shutdown(shutdownCtx)
 	}()
 	url := browserURL(listener.Addr().String())
+	if switched {
+		slog.Warn("监听端口已被占用，已改用其他端口", "requested", *addr, "actual", listener.Addr().String(), "url", url)
+	}
 	slog.Info("GoFile 已启动", "url", url, "root", store.Root(), "archive", zipper.Binary)
-	if *openBrowser {
+	if openInBrowser {
 		go openURL(url)
 	}
 	if err := httpServer.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		fatal(err)
 	}
+}
+
+// resolveOpen 决定启动后是否打开浏览器：命令行显式给出 -open（无论 true
+// 或 false）时完全尊重该值；未显式给出时回环监听的命令行使用体验默认打开，
+// 非回环监听（容器、局域网）保持关闭，避免服务器环境尝试启动浏览器。
+func resolveOpen(flagValue, explicitlySet, loopback bool) bool {
+	if explicitlySet {
+		return flagValue
+	}
+	return loopback
+}
+
+// fallbackAddresses 从 addr 的端口开始顺序生成相邻候选监听地址，最多 attempts 个，
+// 跳过 65535 以上的端口。addr 无法解析或端口为 0 时返回空列表。
+func fallbackAddresses(addr string, attempts int) []string {
+	host, portText, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil
+	}
+	port, err := strconv.Atoi(portText)
+	if err != nil || port <= 0 || port > 65535 || attempts <= 0 {
+		return nil
+	}
+	addresses := make([]string, 0, attempts)
+	for offset := 1; offset <= attempts && port+offset <= 65535; offset++ {
+		addresses = append(addresses, net.JoinHostPort(host, strconv.Itoa(port+offset)))
+	}
+	return addresses
+}
+
+// listenWithFallback 监听 addr；仅当 allowFallback 打开且失败原因是地址已被占用时，
+// 依次尝试相邻端口，最后交给系统分配临时端口。其他监听错误（权限不足、地址非法等）
+// 立即返回，避免掩盖真实配置问题。返回的 bool 表示是否更换了端口。
+func listenWithFallback(addr string, allowFallback bool) (net.Listener, bool, error) {
+	listener, err := net.Listen("tcp", addr)
+	if err == nil {
+		return listener, false, nil
+	}
+	if !allowFallback || !isAddrInUse(err) {
+		return nil, false, err
+	}
+	lastErr := err
+	for _, candidate := range fallbackAddresses(addr, portFallbackAttempts) {
+		listener, candidateErr := net.Listen("tcp", candidate)
+		if candidateErr == nil {
+			return listener, true, nil
+		}
+		if !isAddrInUse(candidateErr) {
+			return nil, false, candidateErr
+		}
+		lastErr = candidateErr
+	}
+	if host, _, splitErr := net.SplitHostPort(addr); splitErr == nil {
+		listener, candidateErr := net.Listen("tcp", net.JoinHostPort(host, "0"))
+		if candidateErr == nil {
+			return listener, true, nil
+		}
+		lastErr = candidateErr
+	}
+	return nil, false, fmt.Errorf("监听 %s 失败，相邻端口均不可用：%w", addr, lastErr)
 }
 
 // resolveToken 按优先级解析访问令牌：命令行 -token > GOFILE_TOKEN > -token-file。
